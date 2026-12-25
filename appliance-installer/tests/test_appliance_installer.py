@@ -1,0 +1,443 @@
+#!/usr/bin/env python3
+"""Comprehensive stdlib-unittest verification suite for Keystone AI Appliance Installer & tty1 TUI.
+
+Runs with zero external test dependencies (`python3 tests/test_appliance_installer.py -v`)
+and is also 100% compatible with `pytest`.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+# build-bundle.sh ships files/ whole: neither this process (imports below, load_module_from_path)
+# nor the Python children it starts may leave __pycache__ behind in the source tree.
+sys.dont_write_bytecode = True
+os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+
+# The tree this file sits in, so a copy of the installer tests itself and not the original.
+INSTALLER_ROOT = Path(os.environ.get("KEYSTONE_INSTALLER_ROOT") or Path(__file__).resolve().parents[1])
+FILES_ROOT = INSTALLER_ROOT / "files"
+LIB_DIR = FILES_ROOT / "lib"
+BIN_DIR = FILES_ROOT / "bin"
+
+if str(LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(LIB_DIR))
+
+import keystone_config_lib as cfg_lib  # noqa: E402
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def load_module_from_path(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def strip_ansi(s: str) -> str:
+    return ANSI_RE.sub("", s)
+
+
+def make_sandbox_paths(tmp_path: Path) -> cfg_lib.AppliancePaths:
+    kdir = tmp_path / "opt/keystone"
+    kdir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(FILES_ROOT / "compose/config.default.yaml", kdir / "config.default.yaml")
+    shutil.copy2(FILES_ROOT / "compose/config.default.yaml", kdir / "config.yaml")
+    (kdir / "state/aiport").mkdir(parents=True, exist_ok=True)
+    state_json = tmp_path / "etc/keystone-appliance/appliance.json"
+    root_prefix = tmp_path / "rootfs"
+    root_prefix.mkdir(parents=True, exist_ok=True)
+    paths = cfg_lib.AppliancePaths(keystone_dir=kdir, appliance_state_path=state_json, root_prefix=root_prefix)
+    cfg_lib.ensure_initial_env(paths)
+    return paths
+
+
+class ApplianceInstallerTestSuite(unittest.TestCase):
+    def test_01_shell_and_python_syntax(self) -> None:
+        for sh in (INSTALLER_ROOT / "install-appliance.sh", INSTALLER_ROOT / "build-bundle.sh"):
+            res = subprocess.run(["bash", "-n", str(sh)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, f"bash -n failed for {sh}: {res.stderr}")
+
+        py_files = [
+            LIB_DIR / "keystone_config_lib.py",
+            LIB_DIR / "keystone_network_lib.py",
+            BIN_DIR / "keystone-config-ctl.py",
+            BIN_DIR / "gpu-autoconfig.py",
+            BIN_DIR / "prefetch-models.py",
+            BIN_DIR / "vram-warmup.py",
+            BIN_DIR / "keystone-tty1-console.py",
+            BIN_DIR / "keystone-powerbtn.py",
+            FILES_ROOT / "gpu_all/sitecustomize.py",
+        ]
+        self.assertEqual(
+            sorted(p.name for p in py_files if p.parent == BIN_DIR),
+            sorted(p.name for p in BIN_DIR.glob("*.py")),
+            "every script the installer deploys from files/bin must be syntax-checked",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            # py_compile always writes its result; the prefix sends it to the temp dir instead of files/*/__pycache__
+            res = subprocess.run(
+                [sys.executable, "-m", "py_compile", *[str(p) for p in py_files]],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "PYTHONPYCACHEPREFIX": td},
+            )
+        self.assertEqual(res.returncode, 0, f"py_compile failed: {res.stderr}")
+
+    def test_02_compose_uses_cdi_runtime_and_no_hardcoded_home_paths(self) -> None:
+        for cf in ("docker-compose.cuda.yml", "docker-compose.whisper.yml", "docker-compose.ollama.yml", "docker-compose.aiport.yml"):
+            txt = (FILES_ROOT / "compose" / cf).read_text(encoding="utf-8")
+            active_lines = "\n".join(ln for ln in txt.splitlines() if not ln.lstrip().startswith("#"))
+            self.assertIn("runtime: nvidia", active_lines, f"{cf} must use CDI runtime: nvidia")
+            self.assertNotIn("gpus:", active_lines, f"{cf} must never use legacy gpus: all")
+
+        forbidden_home = "/" + "home/" + "pi"
+        for p in FILES_ROOT.rglob("*"):
+            if p.is_file() and p.suffix in {".py", ".yml", ".yaml", ".service", ".sh"}:
+                txt = p.read_text(encoding="utf-8", errors="ignore")
+                self.assertNotIn(forbidden_home, txt, f"Found hardcoded home path inside {p}")
+
+        site_txt = (FILES_ROOT / "gpu_all/sitecustomize.py").read_text(encoding="utf-8")
+        self.assertIn("_has_nvidia_device_node", site_txt)
+        self.assertNotIn('os.path.exists("/dev/nvidia0")', site_txt)
+
+    def test_03_settings_roundtrip_across_all_tabs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            paths = make_sandbox_paths(tmp_path)
+            s = cfg_lib.load_all_settings(paths)
+            s.controller_ip = "192.168.50.1"
+            s.advertise_ip = "192.168.50.25"
+            s.trusted_peers = "192.168.50.2, 10.10.0.0/24"
+            s.controller_api_key = "secret-protect-key"
+            s.device_enabled = True
+            s.aiport_enabled = True
+            s.aiport_restream_tls = True
+            s.system_hostname = "nvr-ai-box"
+            s.network_iface = "enp3s0"
+            s.network_mode = "static"
+            s.static_ip_cidr = "192.168.50.25/24"
+            s.static_gateway = "192.168.50.1"
+            s.static_dns = "1.1.1.1, 9.9.9.9"
+            s.web_lan_enabled = True
+            s.detector_variant = "yolox_x"
+            s.detect_fps = 3.0
+            s.confidence_threshold = 0.60
+            s.package_quantization = "x_fp16"
+            s.face_detector = "scrfd_10g"
+            s.face_det_size = 1024
+            s.vehicles_spec = "ABC1234=Alice White Sedan; TRK909=Delivery Truck"
+            s.stt_profile = "openai_turbo"
+            s.stt_language = "yue"
+            s.whisper_compute_type = "float16"
+            s.vision_provider = "ollama"
+            s.vision_model = "qwen3.5:9b"
+            s.clip_quantization = "fp16"
+            s.retroactive_processing = True
+            s.search_language = "fr"
+            s.powerbtn_hold_seconds = 1.5
+            s.setup_completed = True
+
+            cfg_lib.save_all_settings(paths, s)
+            # A sandbox root and no runner: nothing is executed, so the network cannot change and must not claim to.
+            np_dir = paths.root_prefix / "etc/netplan"
+            np_dir.mkdir(parents=True, exist_ok=True)
+            (np_dir / "01-netcfg.yaml").write_text("network:\n  version: 2\n", encoding="utf-8")
+            before = sorted(p for p in tmp_path.rglob("*"))
+            with mock.patch.object(subprocess, "run", side_effect=AssertionError("a command was run")), \
+                 mock.patch.object(subprocess, "Popen", side_effect=AssertionError("a command was started")):
+                report = cfg_lib.apply_host_network_and_firewall(paths, s)
+            self.assertIn(report.network.status, ("refused", "unchanged"))
+            self.assertTrue(report.network.headline.startswith(("NETWORK NOT CHANGED: ", "NETWORK UNCHANGED: ")))
+            appeared = {str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*")} - {str(p.relative_to(tmp_path)) for p in before}
+            self.assertEqual(appeared, {"rootfs/etc/hostname"})  # no network file, backup or journal
+
+            loaded = cfg_lib.load_all_settings(paths)
+            self.assertEqual(loaded.controller_ip, "192.168.50.1")
+            self.assertEqual(loaded.advertise_ip, "192.168.50.25")
+            self.assertEqual(loaded.detector_variant, "yolox_x")
+            self.assertEqual(loaded.detect_fps, 3.0)
+            self.assertEqual(loaded.stt_profile, "openai_turbo")
+            self.assertEqual(loaded.stt_language, "yue")
+            self.assertEqual(loaded.vision_provider, "ollama")
+            self.assertEqual(loaded.vision_model, "qwen3.5:9b")
+            self.assertTrue(loaded.web_lan_enabled)
+            self.assertEqual(loaded.search_language, "fr")
+            self.assertIn("ABC1234=Alice White Sedan", loaded.vehicles_spec)
+            self.assertIn("TRK909=Delivery Truck", loaded.vehicles_spec)
+            self.assertEqual(loaded.powerbtn_hold_seconds, 1.5)
+            self.assertTrue(loaded.setup_completed)
+
+            yml = cfg_lib.YamlConfigEditor(paths.config_path)
+            self.assertTrue(yml.get_search_translation_enabled())
+
+    def test_04_validation_catches_invalid_inputs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            paths = make_sandbox_paths(Path(td))
+            s = cfg_lib.load_all_settings(paths)
+            s.controller_ip = "999.1.1.1"
+            s.network_mode = "static"
+            s.network_iface = "eth0"
+            s.static_ip_cidr = "192.168.1.50"
+            s.static_gateway = "bad-gw"
+            s.vehicles_spec = "MISSING_EQUALS"
+            errs = cfg_lib.validate_settings(s)
+            self.assertGreaterEqual(len(errs), 4)
+
+    def test_05_pbkdf2_admin_pin_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            paths = make_sandbox_paths(Path(td))
+            meta = cfg_lib.load_appliance_meta(paths)
+            self.assertTrue(cfg_lib.verify_admin_pin(meta, ""))
+
+            with self.assertRaises(ValueError):
+                cfg_lib.set_admin_pin(meta, "12")
+            with self.assertRaises(ValueError):
+                cfg_lib.set_admin_pin(meta, "12ab")
+
+            cfg_lib.set_admin_pin(meta, "258099")
+            cfg_lib.save_appliance_meta(paths, meta)
+
+            reloaded = cfg_lib.load_appliance_meta(paths)
+            self.assertTrue(reloaded.pin_enabled)
+            self.assertTrue(cfg_lib.verify_admin_pin(reloaded, "258099"))
+            self.assertFalse(cfg_lib.verify_admin_pin(reloaded, "000000"))
+
+            cfg_lib.clear_admin_pin(reloaded)
+            cfg_lib.save_appliance_meta(paths, reloaded)
+            self.assertFalse(cfg_lib.load_appliance_meta(paths).pin_enabled)
+
+    def test_06_identity_backup_restore_and_factory_reset(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            paths = make_sandbox_paths(tmp_path)
+            (paths.state_dir / "device.crt").write_text("CERT-AIKEY", encoding="utf-8")
+            (paths.state_dir / "device.key").write_text("KEY-AIKEY", encoding="utf-8")
+            (paths.state_dir / "device-state.json").write_text('{"adopted": true}', encoding="utf-8")
+            (paths.state_dir / "aiport/device.crt").write_text("CERT-AIPORT", encoding="utf-8")
+
+            arc = tmp_path / "usb/keystone-identity-test-20261223.tar.zst"
+            members = cfg_lib.create_identity_archive(paths, arc)
+            self.assertIn("state/device.crt", members)
+            self.assertIn("state/aiport/device.crt", members)
+
+            rollback = cfg_lib.factory_reset_adoption_identity(paths)
+            self.assertIsNotNone(rollback)
+            self.assertTrue(rollback.is_file())
+            self.assertFalse((paths.state_dir / "device.crt").exists())
+            self.assertFalse((paths.state_dir / "aiport/device.crt").exists())
+
+            restored = cfg_lib.restore_identity_archive(paths, arc)
+            self.assertIn("state/device.crt", restored)
+            self.assertEqual((paths.state_dir / "device.crt").read_text(encoding="utf-8"), "CERT-AIKEY")
+            self.assertEqual((paths.state_dir / "aiport/device.crt").read_text(encoding="utf-8"), "CERT-AIPORT")
+
+    def test_07_gpu_autoconfig_selection_and_live_dry_run(self) -> None:
+        ga = load_module_from_path("gpu_autoconfig_mod", BIN_DIR / "gpu-autoconfig.py")
+        gpus = [
+            {"index": 0, "name": "RTX 5070", "uuid": "GPU-5070", "vram_mib": 12227.0, "width_cur": 16, "width_max": 16, "bus_id": "01:00.0"},
+            {"index": 1, "name": "RTX 4060", "uuid": "GPU-4060", "vram_mib": 8188.0, "width_cur": 4, "width_max": 8, "bus_id": "04:00.0"},
+        ]
+        mode, ks_g, ol_g = ga.choose_gpu_assignment(gpus)
+        self.assertEqual(mode, "dual-gpu-dedicated")
+        self.assertEqual(ks_g["uuid"], "GPU-4060")
+        self.assertEqual(ol_g["uuid"], "GPU-5070")
+
+        mode1, ks1, ol1 = ga.choose_gpu_assignment([gpus[1]])
+        self.assertEqual(mode1, "single-gpu-shared")
+        self.assertEqual(ks1["uuid"], "GPU-4060")
+        self.assertEqual(ol1["uuid"], "GPU-4060")
+
+        res = subprocess.run([sys.executable, str(BIN_DIR / "gpu-autoconfig.py"), "--dry-run"], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0)
+        if res.stdout.strip().startswith("{"):
+            live = json.loads(res.stdout)
+            self.assertGreaterEqual(live["gpuCount"], 1)
+
+    def test_08_tty1_renders_exact_viewport_dimensions_4_3_and_16_9(self) -> None:
+        tui = load_module_from_path("keystone_tty1_mod", BIN_DIR / "keystone-tty1-console.py")
+        with tempfile.TemporaryDirectory() as td:
+            paths = make_sandbox_paths(Path(td))
+            ctl = tui.ConfigTuiController(paths)
+            ctl.reload_from_disk()
+            sampler = tui.CpuSampler()
+            snap = tui.gather_snapshot(sampler)
+
+            for cols, rows in ((80, 25), (100, 37), (120, 34), (175, 45)):
+                for step in range(4):
+                    ctl.wizard_step = step
+                    frame = tui.render_wizard_frame(cols, rows, ctl)
+                    self.assertEqual(len(frame), rows)
+                    for ln in frame:
+                        self.assertEqual(len(strip_ansi(ln)), cols)
+
+                for tab in range(len(tui.CONFIG_TABS)):
+                    ctl.tab_idx = tab
+                    frame = tui.render_config_frame(cols, rows, ctl)
+                    self.assertEqual(len(frame), rows)
+                    for ln in frame:
+                        self.assertEqual(len(strip_ansi(ln)), cols)
+
+                m_frame = tui.render_monitor_frame(
+                    cols, rows, sampler.short_name, sampler.threads, snap, 0, 3, None, None, None, "", True
+                )
+                self.assertEqual(len(m_frame), rows)
+                for ln in m_frame:
+                    self.assertEqual(len(strip_ansi(ln)), cols)
+
+    def test_09_tty1_interactive_editing_and_wizard_presets(self) -> None:
+        tui = load_module_from_path("keystone_tty1_mod2", BIN_DIR / "keystone-tty1-console.py")
+        with tempfile.TemporaryDirectory() as td:
+            paths = make_sandbox_paths(Path(td))
+            ctl = tui.ConfigTuiController(paths)
+            ctl.reload_from_disk()
+
+            ctl.apply_wizard_preset("lean_8gb")
+            self.assertEqual(ctl.draft.vision_provider, "disabled")
+            self.assertEqual(ctl.draft.stt_profile, "openai_turbo")
+
+            ctl.apply_wizard_preset("max_vlm")
+            self.assertEqual(ctl.draft.vision_provider, "ollama")
+            self.assertEqual(ctl.draft.vision_model, "qwen3.5:9b")
+            self.assertEqual(ctl.draft.stt_profile, "openai_large_v3")
+
+            ip_field = ctl.fields_for_tab(0)[0]
+            self.assertFalse(tui.toggle_or_begin_edit(ctl, ip_field))
+            self.assertIsNotNone(ctl.edit_field)
+            ctl.edit_buf = "192.168.88.1"
+            tui.commit_inline_edit(ctl)
+            self.assertEqual(ctl.draft.controller_ip, "192.168.88.1")
+            self.assertTrue(ctl.dirty)
+
+    def test_10_installer_dry_run_across_debian_ubuntu_arch(self) -> None:
+        cases = (
+            ('ID=debian\nVERSION_ID="13"\nVERSION_CODENAME=trixie\nPRETTY_NAME="Debian GNU/Linux 13 (trixie)"\n', "family=debian", "apt-get install"),
+            ('ID=ubuntu\nID_LIKE=debian\nVERSION_ID="24.04"\nVERSION_CODENAME=noble\nPRETTY_NAME="Ubuntu 24.04.2 LTS"\n', "family=ubuntu", "apt-get install"),
+            ('ID=arch\nPRETTY_NAME="Arch Linux"\n', "family=arch", "pacman -S --needed"),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(shlex.split(td), [td], "the temp dir must survive the unquoted dry-run print")
+            for idx, (content, marker, pkg_cmd) in enumerate(cases):
+                os_rel = Path(td) / f"os-release-{idx}"
+                os_rel.write_text(content, encoding="utf-8")
+                kdir = Path(td) / f"case-{idx}/opt/keystone"
+                res = subprocess.run(
+                    [
+                        "bash",
+                        str(INSTALLER_ROOT / "install-appliance.sh"),
+                        "--dry-run",
+                        "--os-release",
+                        str(os_rel),
+                        "--install-dir",
+                        str(kdir),
+                        "--controller-ip",
+                        "192.168.10.1",
+                        "--pin",
+                        "1234",
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, f"Dry-run failed: {res.stderr}\n{res.stdout}")
+                out = strip_ansi(res.stdout)
+                self.assertIn(marker, out)
+                self.assertIn("keystone-tty1.service", out)
+                self.assertIn("keystone-prefetch-models", out)
+                self.assertIn(f"[DRY-RUN] {pkg_cmd} ", out)
+                for phase in range(1, 7):
+                    self.assertIn(f"Phase {phase}/6", out)
+                self.assertIn("Installation Complete", out)
+                self.assertNotIn("[ERROR]", strip_ansi(res.stderr))
+                self.assertFalse(kdir.exists(), "a dry run must not create the install directory")
+
+                # The installer only prints this command in a dry run. Run it for real against the
+                # sandbox, with exactly the printed arguments, so a call the CLI rejects cannot pass.
+                ctl_lines = [ln for ln in out.splitlines() if ln.startswith("  [DRY-RUN] keystone-config-ctl ")]
+                self.assertEqual(len(ctl_lines), 1, out)
+                ctl_args = shlex.split(ctl_lines[0].split("keystone-config-ctl ", 1)[1])
+                self.assertIn(str(kdir), ctl_args)
+                kdir.mkdir(parents=True)
+                shutil.copy2(FILES_ROOT / "compose/config.default.yaml", kdir / "config.default.yaml")
+                empty_path = Path(td) / f"case-{idx}/no-host-tools"
+                empty_path.mkdir()
+                ctl = subprocess.run(
+                    [sys.executable, "-B", str(BIN_DIR / "keystone-config-ctl.py"), *ctl_args],
+                    capture_output=True,
+                    text=True,
+                    env={"PATH": str(empty_path), "KEYSTONE_APPLIANCE_STATE": str(Path(td) / f"case-{idx}/etc/appliance.json")},
+                )
+                self.assertEqual(ctl.returncode, 0, f"keystone-config-ctl rejected the installer's call {ctl_args}: {ctl.stderr}")
+                self.assertIn("KEYSTONE_CONTROLLER_IP=192.168.10.1", (kdir / ".env").read_text(encoding="utf-8"))
+                self.assertTrue((kdir / "config.yaml").is_file())
+
+    def test_11_build_bundle_creates_valid_checksummed_archive(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            out_arc = tmp_path / "keystone-test-bundle.tar.zst"
+            res = subprocess.run(
+                ["bash", str(INSTALLER_ROOT / "build-bundle.sh"), "--output", str(out_arc)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, f"build-bundle.sh failed: {res.stderr}\n{res.stdout}")
+            self.assertTrue(out_arc.is_file())
+            self.assertTrue(Path(f"{out_arc}.sha256").is_file())
+
+            # The checksum must verify where the two files end up (USB stick, new computer). They are moved,
+            # not copied, so a checksum file that still points at the build location cannot pass.
+            moved = tmp_path / "moved-elsewhere"
+            moved.mkdir()
+            shutil.move(f"{out_arc}.sha256", moved / f"{out_arc.name}.sha256")
+            out_arc = Path(shutil.move(out_arc, moved / out_arc.name))
+            chk = subprocess.run(["sha256sum", "-c", f"{out_arc.name}.sha256"], cwd=moved, capture_output=True, text=True)
+            self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+
+            listing = subprocess.run(["tar", "-I", "zstd", "-tf", str(out_arc)], capture_output=True, text=True, check=True).stdout
+            self.assertIn("keystone-appliance-installer/install-appliance.sh", listing)
+            self.assertIn("keystone-appliance-installer/files/bin/keystone-tty1-console.py", listing)
+            self.assertIn("keystone-appliance-installer/files/lib/keystone_network_lib.py", listing)
+            self.assertIn("keystone-appliance-installer/files/sounds/shutdown-voice.wav", listing)
+            self.assertNotIn("__pycache__", listing)
+            self.assertNotIn(".pyc", listing)
+
+    def test_12_live_host_tty8_console_matches_repo_script(self) -> None:
+        live_console = Path("/usr/local/bin/keystone-console")
+        repo_console = INSTALLER_ROOT.parent / "keystone" / "scripts" / "keystone-console.py"
+        tty8_unit_file = Path("/etc/systemd/system/keystone-console.service")
+        # These are fixed paths of the development host that runs the tty8 kiosk; no other machine has them.
+        missing = [str(p) for p in (live_console, repo_console, tty8_unit_file) if not p.is_file()]
+        if missing:
+            self.skipTest(f"not the development host with the tty8 kiosk (missing: {', '.join(missing)})")
+        self.assertTrue(live_console.is_file())
+        self.assertTrue(repo_console.is_file())
+        self.assertEqual(live_console.read_bytes(), repo_console.read_bytes(), f"{live_console} is not a copy of {repo_console}")
+        # The other installed copies: a changed script that was never installed leaves the old one running.
+        for name, script in (
+            ("keystone-gpu-autoconfig", "gpu-autoconfig.py"),
+            ("keystone-vram-warmup", "vram-warmup.py"),
+            ("keystone-powerbtn", "keystone-powerbtn.py"),
+        ):
+            installed, repo = live_console.parent / name, repo_console.parent / script
+            for path in (installed, repo):
+                self.assertTrue(path.is_file(), f"{path} is missing")
+            self.assertEqual(installed.read_bytes(), repo.read_bytes(), f"{installed} is not a copy of {repo}")
+        tty8_unit = tty8_unit_file.read_text(encoding="utf-8")
+        self.assertIn("/dev/tty8", tty8_unit)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

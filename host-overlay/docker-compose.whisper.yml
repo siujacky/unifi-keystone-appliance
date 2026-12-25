@@ -1,0 +1,19 @@
+services:
+  whisper:
+    image: ghcr.io/speaches-ai/speaches:latest-cuda
+    container_name: keystone-whisper
+    restart: always
+    runtime: nvidia
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./whisper-cache:/home/ubuntu/.cache/huggingface/hub
+    environment:
+      NVIDIA_VISIBLE_DEVICES: ${WHISPER_VISIBLE_DEVICES:-all}
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      CUDA_DEVICE_ORDER: PCI_BUS_ID
+      WHISPER__INFERENCE_DEVICE: cuda
+      WHISPER__COMPUTE_TYPE: ${WHISPER_COMPUTE_TYPE:-int8_float16}
+      WHISPER__TTL: ${WHISPER_MODEL_TTL:-300}
+      STT_MODEL_TTL: ${WHISPER_MODEL_TTL:-300}
+      ENABLE_UI: "false"

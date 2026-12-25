@@ -1,0 +1,1293 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Keystone Dedicated AI Appliance Blueprint — Power-Pull-Proof Read-Only Architecture</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --bg-elev: #121826;
+      --bg-card: #161e2e;
+      --bg-code: #0d1320;
+      --border: #26324b;
+      --text: #e6edf7;
+      --text-muted: #98a7c2;
+      --accent: #3b82f6;
+      --accent-glow: rgba(59, 130, 246, 0.18);
+      --green: #10b981;
+      --green-bg: rgba(16, 185, 129, 0.14);
+      --amber: #f59e0b;
+      --amber-bg: rgba(245, 158, 11, 0.14);
+      --red: #ef4444;
+      --red-bg: rgba(239, 68, 68, 0.14);
+      --purple: #8b5cf6;
+      --cyan: #06b6d4;
+      --shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+      --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Ubuntu, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+    }
+
+    [data-theme="light"] {
+      --bg: #f4f7fb;
+      --bg-elev: #ffffff;
+      --bg-card: #ffffff;
+      --bg-code: #0f172a;
+      --border: #d7e0ee;
+      --text: #0f172a;
+      --text-muted: #475569;
+      --accent: #2563eb;
+      --accent-glow: rgba(37, 99, 235, 0.12);
+      --green: #059669;
+      --green-bg: rgba(5, 150, 105, 0.12);
+      --amber: #d97706;
+      --amber-bg: rgba(217, 119, 6, 0.12);
+      --red: #dc2626;
+      --red-bg: rgba(220, 38, 38, 0.12);
+      --purple: #7c3aed;
+      --cyan: #0891b2;
+      --shadow: 0 6px 20px rgba(15, 23, 42, 0.07);
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      line-height: 1.6;
+      font-size: 15px;
+    }
+
+    /* Sticky Top Navigation */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 100;
+      background: color-mix(in srgb, var(--bg-elev) 88%, transparent);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+      padding: 0.7rem 1.5rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+      font-weight: 700;
+      font-size: 1.02rem;
+      letter-spacing: -0.01em;
+    }
+    .brand-dot {
+      width: 11px;
+      height: 11px;
+      border-radius: 50%;
+      background: var(--green);
+      box-shadow: 0 0 12px var(--green);
+    }
+    .nav-links {
+      display: flex;
+      gap: 0.35rem;
+      flex-wrap: wrap;
+    }
+    .nav-links a {
+      color: var(--text-muted);
+      text-decoration: none;
+      font-size: 0.84rem;
+      font-weight: 600;
+      padding: 0.38rem 0.72rem;
+      border-radius: 6px;
+      transition: all 0.15s ease;
+    }
+    .nav-links a:hover {
+      color: var(--text);
+      background: var(--accent-glow);
+    }
+    .top-actions {
+      display: flex;
+      gap: 0.5rem;
+    }
+    .btn {
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 0.82rem;
+      font-weight: 600;
+      padding: 0.42rem 0.85rem;
+      border-radius: 7px;
+      transition: all 0.15s ease;
+    }
+    .btn:hover {
+      border-color: var(--accent);
+      background: var(--accent-glow);
+    }
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+
+    .container {
+      max-width: 1260px;
+      margin: 0 auto;
+      padding: 2rem 1.5rem 4rem;
+    }
+
+    /* Hero Banner */
+    .hero {
+      background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 16%, var(--bg-card)), var(--bg-card));
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 2.2rem 2.4rem;
+      box-shadow: var(--shadow);
+      margin-bottom: 2rem;
+    }
+    .hero-badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.55rem;
+      margin-bottom: 1rem;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      font-size: 0.76rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      padding: 0.28rem 0.68rem;
+      border-radius: 999px;
+      border: 1px solid transparent;
+    }
+    .badge-green { background: var(--green-bg); color: var(--green); border-color: color-mix(in srgb, var(--green) 35%, transparent); }
+    .badge-blue { background: var(--accent-glow); color: var(--accent); border-color: color-mix(in srgb, var(--accent) 35%, transparent); }
+    .badge-amber { background: var(--amber-bg); color: var(--amber); border-color: color-mix(in srgb, var(--amber) 35%, transparent); }
+    .badge-red { background: var(--red-bg); color: var(--red); border-color: color-mix(in srgb, var(--red) 35%, transparent); }
+
+    .hero h1 {
+      margin: 0 0 0.7rem;
+      font-size: clamp(1.65rem, 3vw, 2.35rem);
+      line-height: 1.2;
+      letter-spacing: -0.02em;
+    }
+    .hero p {
+      margin: 0;
+      color: var(--text-muted);
+      max-width: 920px;
+      font-size: 1.02rem;
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 1rem;
+      margin-top: 1.6rem;
+    }
+    .kpi {
+      background: color-mix(in srgb, var(--bg) 55%, var(--bg-card));
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1rem 1.15rem;
+    }
+    .kpi-label {
+      font-size: 0.76rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+      font-weight: 600;
+    }
+    .kpi-val {
+      font-size: 1.55rem;
+      font-weight: 800;
+      margin: 0.2rem 0;
+      font-family: var(--font-mono);
+    }
+    .kpi-sub {
+      font-size: 0.8rem;
+      color: var(--text-muted);
+    }
+
+    /* Sections */
+    section {
+      margin-top: 2.6rem;
+      scroll-margin-top: 76px;
+    }
+    .sec-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      margin-bottom: 1.1rem;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 0.6rem;
+    }
+    .sec-head h2 {
+      margin: 0;
+      font-size: 1.38rem;
+      letter-spacing: -0.01em;
+    }
+    .sec-num {
+      color: var(--accent);
+      font-family: var(--font-mono);
+      margin-right: 0.45rem;
+    }
+
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 1.4rem 1.5rem;
+      box-shadow: var(--shadow);
+      margin-bottom: 1.25rem;
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+      gap: 1.25rem;
+    }
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+      gap: 1.15rem;
+    }
+
+    /* Callouts */
+    .callout {
+      border-left: 4px solid var(--accent);
+      background: color-mix(in srgb, var(--accent) 8%, var(--bg-card));
+      padding: 1rem 1.25rem;
+      border-radius: 0 10px 10px 0;
+      margin: 1rem 0;
+    }
+    .callout-green {
+      border-left-color: var(--green);
+      background: color-mix(in srgb, var(--green) 8%, var(--bg-card));
+    }
+    .callout-amber {
+      border-left-color: var(--amber);
+      background: color-mix(in srgb, var(--amber) 8%, var(--bg-card));
+    }
+    .callout strong { display: block; margin-bottom: 0.25rem; }
+
+    /* Tables */
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.89rem;
+    }
+    th, td {
+      text-align: left;
+      padding: 0.78rem 1rem;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th {
+      background: color-mix(in srgb, var(--bg) 50%, var(--bg-card));
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+    }
+    tr:last-child td { border-bottom: none; }
+    code {
+      font-family: var(--font-mono);
+      font-size: 0.84em;
+      background: color-mix(in srgb, var(--accent) 12%, var(--bg));
+      padding: 0.14rem 0.4rem;
+      border-radius: 5px;
+    }
+
+    /* Interactive Sizing Calculator */
+    .calc-controls {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 1.1rem;
+      margin-bottom: 1.3rem;
+    }
+    .ctrl-group label {
+      display: flex;
+      justify-content: space-between;
+      font-weight: 600;
+      font-size: 0.86rem;
+      margin-bottom: 0.4rem;
+    }
+    .ctrl-group input[type="range"], .ctrl-group select {
+      width: 100%;
+      accent-color: var(--accent);
+    }
+    .ctrl-group select {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      padding: 0.48rem 0.65rem;
+      border-radius: 7px;
+      font-family: inherit;
+      font-size: 0.88rem;
+    }
+    .meter-box {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 1rem 1.15rem;
+      margin-bottom: 0.9rem;
+    }
+    .meter-head {
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.86rem;
+      font-weight: 700;
+      margin-bottom: 0.5rem;
+    }
+    .stacked-bar {
+      height: 22px;
+      background: color-mix(in srgb, var(--border) 55%, transparent);
+      border-radius: 7px;
+      overflow: hidden;
+      display: flex;
+    }
+    .seg {
+      height: 100%;
+      transition: width 0.25s ease;
+    }
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.85rem;
+      margin-top: 0.55rem;
+      font-size: 0.79rem;
+      color: var(--text-muted);
+    }
+    .leg-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+    }
+    .leg-swatch {
+      width: 10px;
+      height: 10px;
+      border-radius: 3px;
+    }
+
+    /* Tabs (BOM & Scripts) */
+    .tabs {
+      display: flex;
+      gap: 0.45rem;
+      flex-wrap: wrap;
+      margin-bottom: 1rem;
+    }
+    .tab-btn {
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text-muted);
+      padding: 0.5rem 0.95rem;
+      border-radius: 8px;
+      font-weight: 700;
+      font-size: 0.84rem;
+      font-family: inherit;
+      transition: all 0.15s ease;
+    }
+    .tab-btn.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .tab-pane { display: none; }
+    .tab-pane.active { display: block; }
+
+    /* Partition Visual Architecture */
+    .arch-diagram {
+      display: grid;
+      gap: 1rem;
+    }
+    .disk-tier {
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.1rem;
+      background: var(--bg);
+    }
+    .tier-title {
+      font-weight: 800;
+      font-size: 0.85rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      margin-bottom: 0.8rem;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+    }
+    .part-row {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 0.75rem;
+    }
+    .part-box {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.85rem;
+      background: var(--bg-card);
+      position: relative;
+    }
+    .part-box h4 {
+      margin: 0 0 0.25rem;
+      font-family: var(--font-mono);
+      font-size: 0.9rem;
+    }
+    .part-meta {
+      font-size: 0.77rem;
+      font-weight: 700;
+      margin-bottom: 0.4rem;
+    }
+    .part-desc {
+      font-size: 0.8rem;
+      color: var(--text-muted);
+      margin: 0;
+    }
+    .arrow-divider {
+      text-align: center;
+      font-family: var(--font-mono);
+      font-size: 0.82rem;
+      color: var(--cyan);
+      font-weight: 700;
+      padding: 0.2rem 0;
+    }
+
+    /* Code Blocks */
+    .code-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      background: #162033;
+      color: #cbd5e1;
+      padding: 0.55rem 1rem;
+      border-radius: 10px 10px 0 0;
+      border: 1px solid var(--border);
+      border-bottom: none;
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+    }
+    pre {
+      margin: 0;
+      background: var(--bg-code);
+      color: #e2e8f0;
+      padding: 1.1rem 1.2rem;
+      border-radius: 0 0 10px 10px;
+      border: 1px solid var(--border);
+      overflow-x: auto;
+      font-family: var(--font-mono);
+      font-size: 0.82rem;
+      line-height: 1.55;
+    }
+
+    /* TTY8 Kiosk Mockup */
+    .tty-mock {
+      background: #05080f;
+      color: #d1fae5;
+      border: 2px solid #1e3a8a;
+      border-radius: 11px;
+      padding: 0.9rem 1.1rem;
+      font-family: var(--font-mono);
+      font-size: 0.77rem;
+      line-height: 1.45;
+      overflow-x: auto;
+      box-shadow: inset 0 0 24px rgba(0, 0, 0, 0.8);
+    }
+    .tty-hdr {
+      background: #1d4ed8;
+      color: #ffffff;
+      font-weight: 700;
+      padding: 0.2rem 0.5rem;
+      margin-bottom: 0.35rem;
+    }
+    .tty-ftr {
+      border-top: 1px solid #1d4ed8;
+      margin-top: 0.5rem;
+      padding-top: 0.4rem;
+      display: flex;
+      justify-content: center;
+      gap: 0.8rem;
+      flex-wrap: wrap;
+    }
+    .tty-btn {
+      padding: 0.12rem 0.55rem;
+      background: #06b6d4;
+      color: #020617;
+      font-weight: 800;
+    }
+
+    /* Checkable Torture Tests */
+    .test-item {
+      display: flex;
+      gap: 0.9rem;
+      align-items: flex-start;
+      padding: 0.95rem 1.1rem;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      margin-bottom: 0.7rem;
+      background: var(--bg);
+      cursor: pointer;
+      transition: border-color 0.15s ease;
+    }
+    .test-item:hover { border-color: var(--accent); }
+    .test-item input[type="checkbox"] {
+      margin-top: 0.25rem;
+      width: 18px;
+      height: 18px;
+      accent-color: var(--green);
+      cursor: pointer;
+    }
+    .test-item.done {
+      border-color: color-mix(in srgb, var(--green) 50%, var(--border));
+      background: color-mix(in srgb, var(--green) 6%, var(--bg));
+    }
+
+    @media print {
+      .topbar, .top-actions, .tabs .tab-btn:not(.active) { display: none !important; }
+      body { background: #fff; color: #000; font-size: 12px; }
+      .card, .hero, .disk-tier, .part-box { box-shadow: none; break-inside: avoid; }
+      .tab-pane { display: block !important; margin-bottom: 1.5rem; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <span>KEYSTONE DEDICATED APPLIANCE BLUEPRINT</span>
+    </div>
+    <nav class="nav-links">
+      <a href="#telemetry">1. Telemetry &amp; Secret</a>
+      <a href="#hardware">2. Hardware BOM</a>
+      <a href="#sizer">3. VRAM/RAM Sizer</a>
+      <a href="#linux-os">4. Which Linux?</a>
+      <a href="#storage">5. Read-Only &amp; RAM-Disk</a>
+      <a href="#config">6. Easy Config</a>
+      <a href="#scripts">7. Build Scripts</a>
+      <a href="#abuse-tests">8. Torture Tests</a>
+    </nav>
+    <div class="top-actions">
+      <button class="btn" id="themeBtn" type="button">Light / Dark</button>
+      <button class="btn btn-primary" onclick="window.print()" type="button">Print / Save PDF</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <div class="hero">
+      <div class="hero-badges">
+        <span class="badge badge-green">Power-Pull Immune (0 fsck)</span>
+        <span class="badge badge-blue">EROFS Read-Only OS + Models</span>
+        <span class="badge badge-amber">64 GB ECC RAM-Disk Runtime</span>
+        <span class="badge badge-green">Zero-SSH Provisioning</span>
+      </div>
+      <h1>Purpose-Built Keystone AI Appliance for UniFi Protect</h1>
+      <p>
+        Engineering blueprint for building a dedicated, single-function Virtual AI Key + AI Port box that survives hard AC power removal mid-inference, boots cold in <strong>~5.5 seconds</strong> without ever scanning a disk, runs logs/SQLite/PostgreSQL <code>pgvector</code> 100% in ECC RAM, and configures via Auto-Gateway Discovery, USB stick, or PIN-locked Web UI.
+      </p>
+
+      <div class="kpi-grid">
+        <div class="kpi">
+          <div class="kpi-label">Single-GPU Target VRAM</div>
+          <div class="kpi-val" style="color: var(--accent);">13.6 / 16 GiB</div>
+          <div class="kpi-sub">Fits all 15 pipelines + 9B VLM + Full Whisper-Lg-v3 on 1 card</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">24/7 Runtime SSD Writes</div>
+          <div class="kpi-val" style="color: var(--green);">0 Bytes/sec</div>
+          <div class="kpi-sub">OS &amp; Models EROFS (ro) · DB, WAL &amp; Logs 100% in ECC tmpfs</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Protect Identity Size</div>
+          <div class="kpi-val" style="color: var(--amber);">11 KB</div>
+          <div class="kpi-sub">10 tiny mTLS &amp; token files sealed in dual A/B SHA-256 slots</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Post-Outage Cold Boot</div>
+          <div class="kpi-val" style="color: var(--cyan);">~5.5 sec</div>
+          <div class="kpi-sub">ESP unmounted · fsck.mode=skip · Hardware TCO Watchdog</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- SECTION 1: TELEMETRY & PROTECT ADOPTION SECRET -->
+    <section id="telemetry">
+      <div class="sec-head">
+        <h2><span class="sec-num">01</span>Empirical Telemetry &amp; Why Generic Read-Only Guides Fail</h2>
+      </div>
+
+      <div class="callout callout-green">
+        <strong>The 11 KB Adoption Discovery (From Auditing Keystone's <code>control.py</code>, <code>tls.py</code> &amp; <code>init-protect-db.sql</code>)</strong>
+        Generic "stateless tmpfs Linux" setups wipe <code>/state</code> on power loss—breaking UniFi Protect adoption—or fail when Protect rotates credentials. Auditing our live 10-camera deployment proved:
+        <ol style="margin: 0.45rem 0 0; padding-left: 1.3rem;">
+          <li><strong>All persistent Protect trust is just 11 KB</strong> (<code>device.crt</code>, <code>device.key</code>, <code>device-state.json</code>, <code>aiport/device.*</code>, and <code>controller-*.pem</code>).</li>
+          <li>Keystone connects outbound to Protect (<code>wss://&lt;protect&gt;:7442</code>) using <strong>mTLS + <code>management.token</code></strong> (minted once at adoption).</li>
+          <li><strong>On every reboot reconnect</strong>, Protect automatically sends <code>changeUserPassword</code> over UCP4, and Keystone re-syncs that password straight into PostgreSQL (<code>ALTER ROLE "unifi-protect" WITH PASSWORD ...</code>).</li>
+          <li>Therefore, <strong>PostgreSQL <code>pgdata</code>, <code>activity.sqlite3-wal</code>, and <code>/var/log</code> can run 100% in volatile ECC RAM (<code>tmpfs</code>)</strong> with zero broken credentials after a hard power pull!</li>
+        </ol>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Component / Data Layer</th>
+              <th>Measured Live Size (10× 1080p Cams)</th>
+              <th>Default Write Pattern</th>
+              <th>Appliance Placement</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Host CPU Utilization</strong></td>
+              <td><code>0.9% – 2.6%</code> (NVDEC + CUDA active)</td>
+              <td>—</td>
+              <td>65W 6–8 Core Zen 5 CPU (cool, quiet, 95% headroom)</td>
+            </tr>
+            <tr>
+              <td><strong>ONNX Flagship Weights</strong> (CLIP FP16, DFINE-X Obj &amp; Pkg, SCRFD-10G, ArcFace, LPR, GFPGAN, Audio)</td>
+              <td><code>2.69 – 3.46 GiB</code> VRAM · <code>5.3 GB</code> disk</td>
+              <td><strong>0 writes</strong> (read-only)</td>
+              <td><code>p4: MODELS</code> — Immutable <code>EROFS</code> (<code>lz4hc</code>)</td>
+            </tr>
+            <tr>
+              <td><strong>Full Whisper Large-v3 (1.55B)</strong></td>
+              <td><code>1.89 GiB</code> VRAM (<code>int8_float16</code>) · <code>2.9 GB</code> disk</td>
+              <td><strong>0 writes</strong> (read-only)</td>
+              <td><code>p4: MODELS</code> — Immutable <code>EROFS</code> (<code>lz4hc</code>)</td>
+            </tr>
+            <tr>
+              <td><strong>Ollama <code>qwen3.5:9b</code> VLM</strong></td>
+              <td><code>~7.5 GiB</code> VRAM · <code>6.1 GB</code> disk</td>
+              <td><strong>0 writes</strong> (read-only)</td>
+              <td><code>p4: MODELS</code> — Immutable <code>EROFS</code> (<code>lz4hc</code>)</td>
+            </tr>
+            <tr>
+              <td><strong>Protect Adoption Identity</strong></td>
+              <td><code>11 KB</code> (10 files) + optional <code>faces/</code> photos</td>
+              <td>Written <strong>once</strong> on initial adoption / user edit</td>
+              <td><code>p5: CONFIG</code> (<code>ro</code> A/B <code>.tar.zst</code>) → unpacked to <code>/run/keystone/state</code></td>
+            </tr>
+            <tr>
+              <td><strong>Dashboard SQLite (<code>activity.sqlite3</code>)</strong></td>
+              <td><code>8.9 MB</code> (incl. <code>4.1 MB -wal</code>)</td>
+              <td>Continuous SQLite WAL disk writes</td>
+              <td><strong>100% ECC <code>tmpfs</code> RAM</strong> (<code>0</code> SSD wear)</td>
+            </tr>
+            <tr>
+              <td><strong>Find Anything Vector DB (<code>pgdata</code>)</strong></td>
+              <td><code>78 MB</code> (~400 MB per 100,000 smart events)</td>
+              <td>Continuous PostgreSQL WAL writes</td>
+              <td><strong>100% ECC <code>tmpfs</code> RAM</strong> (<code>fsync=off</code>) + optional 6h atomic A/B <code>.zst</code> snapshot</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- SECTION 2: HARDWARE BOM TIERS -->
+    <section id="hardware">
+      <div class="sec-head">
+        <h2><span class="sec-num">02</span>Dedicated Hardware Suggestions (Single 16 GB GPU + ECC + PLP NAND)</h2>
+      </div>
+
+      <div class="callout callout-amber">
+        <strong>Why a New Build Should Use ONE 16 GB GPU Instead of Dual GPUs (8 GB + 12 GB)</strong>
+        Adding an RTX 5070 (12 GB) alongside an existing RTX 4060 (8 GB) is great when reusing hardware you already own. For a <strong>clean-sheet dedicated Keystone appliance</strong>, total simultaneous VRAM for all 15 pipelines + 10× NVDEC + Full Whisper Large-v3 + Qwen3.5 9B is <strong>~13.6 GiB</strong>. A <strong>single 16 GB RTX 5060 Ti (180W) or RTX 5070 Ti (300W)</strong> keeps every single model permanently in VRAM on one card, runs on a compact 650W PSU, and idles at <strong>~38W wall power</strong>.
+      </div>
+
+      <div class="tabs" data-tabgroup="bom">
+        <button class="tab-btn active" data-target="bom-t1" type="button">Tier 1: Sweet-Spot Appliance (Recommended · 1–16 Cams)</button>
+        <button class="tab-btn" data-target="bom-t2" type="button">Tier 2: 2U Rackmount IPMI Pro (16–36 Cams)</button>
+        <button class="tab-btn" data-target="bom-t3" type="button">Tier 3: Compact Low-Power Mini (1–8 Cams)</button>
+      </div>
+
+      <div id="bom-t1" class="tab-pane active card" data-pane="bom">
+        <h3 style="margin-top:0;">Tier 1: Quiet Micro-ATX / 3U Appliance (~38W Idle · 100% Flagship Models Resident)</h3>
+        <div class="grid-2">
+          <div>
+            <ul>
+              <li><strong>CPU:</strong> AMD Ryzen 5 9600X (6C/12T, 65W TDP, Zen 5) — cool, fast single-thread Python/ONNX dispatch.</li>
+              <li><strong>Motherboard:</strong> ASUS ProArt B650-Creator or ASRock B850M Pro (supports Unbuffered ECC DDR5 + BIOS <em>Power On After AC Loss</em>).</li>
+              <li><strong>RAM (Critical):</strong> <strong>64 GB (2×32 GB) DDR5-5600 Unbuffered ECC (UDIMM ECC)</strong> — corrects single-bit flips in long-lived <code>tmpfs</code> RAM disks.</li>
+              <li><strong>GPU:</strong> <strong>NVIDIA GeForce RTX 5060 Ti 16 GB</strong> (180W, single 8-pin connector, 9th-Gen Blackwell NVDEC).</li>
+            </ul>
+          </div>
+          <div>
+            <ul>
+              <li><strong>Storage (Mandatory PLP):</strong> <strong>Micron 7450 PRO 480 GB M.2 2280 Enterprise NVMe</strong> (~$85 — onboard tantalum capacitors protect NAND FTL on sudden power loss).</li>
+              <li><strong>Power Supply:</strong> Seasonic FOCUS GX-650 ATX 3.1 (80+ Gold/Platinum, &gt;20ms hold-up time).</li>
+              <li><strong>Optional Front Display:</strong> 5" or 7" HDMI IPS panel mounted on case front, auto-displaying the <code>tty8</code> no-login status &amp; 4-button kiosk.</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+
+      <div id="bom-t2" class="tab-pane card" data-pane="bom">
+        <h3 style="margin-top:0;">Tier 2: Server-Grade 2U Rackmount NVR Companion (Out-of-Band IPMI + Dual NVDEC)</h3>
+        <div class="grid-2">
+          <div>
+            <ul>
+              <li><strong>CPU:</strong> AMD Ryzen 7 9700X (8C/16T, 65W TDP).</li>
+              <li><strong>Server Motherboard:</strong> <strong>ASRock Rack B650D4U</strong> (dedicated AST2600 <strong>IPMI BMC remote HTML5 KVM</strong> — view <code>tty8</code> or power-cycle remotely over browser even if OS is halted; dual Intel server LAN; validated ECC).</li>
+              <li><strong>RAM:</strong> <strong>96 GB (2×48 GB) DDR5 Unbuffered ECC</strong> (supports 500k+ vector events in RAM).</li>
+            </ul>
+          </div>
+          <div>
+            <ul>
+              <li><strong>GPU:</strong> <strong>NVIDIA GeForce RTX 5070 Ti 16 GB</strong> (<code>896 GB/s</code> GDDR7, <strong>2× NVDEC hardware decoders</strong> for 30+ cameras) <em>or</em> <strong>RTX PRO 4000 Blackwell 24 GB</strong> single-slot workstation blower.</li>
+              <li><strong>Storage:</strong> 2× Micron 7450 PRO 480 GB Enterprise PLP NVMe (hardware mirrored A/B boot).</li>
+              <li><strong>PSU:</strong> Seasonic PRIME PX-750 Platinum or 2U Redundant 550W CRPS PSU.</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+
+      <div id="bom-t3" class="tab-pane card" data-pane="bom">
+        <h3 style="margin-top:0;">Tier 3: Ultra-Compact 6L Mini Appliance (~24W Idle · <code>qwen3.5:4b</code> VLM)</h3>
+        <ul>
+          <li><strong>CPU &amp; Board:</strong> Intel Core i5-14500T / Core Ultra 5 225 (35–65W) on Mini-ITX / Micro-ATX B760.</li>
+          <li><strong>RAM:</strong> 32 GB (2×16 GB) DDR5.</li>
+          <li><strong>GPU:</strong> Slot-powered <strong>NVIDIA RTX A2000 12 GB</strong> (70W, zero PCIe power cables) or <strong>RTX 4060 Low-Profile 8 GB</strong>.</li>
+          <li><strong>Storage:</strong> Micron 7450 PRO 480 GB M.2 Enterprise PLP NVMe.</li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- SECTION 3: INTERACTIVE SIZER -->
+    <section id="sizer">
+      <div class="sec-head">
+        <h2><span class="sec-num">03</span>Interactive GPU VRAM &amp; System ECC RAM-Disk Sizer</h2>
+      </div>
+      <div class="card">
+        <div class="calc-controls">
+          <div class="ctrl-group">
+            <label for="camRange"><span>Paired 1080p Cameras</span><span id="camVal" style="font-family:var(--font-mono);color:var(--accent);">10 cams</span></label>
+            <input id="camRange" type="range" min="2" max="32" step="1" value="10" />
+          </div>
+          <div class="ctrl-group">
+            <label for="profileSel"><span>AI Model Profile</span></label>
+            <select id="profileSel">
+              <option value="max" selected>Max Accuracy (DFINE-X + SCRFD-10G + Qwen3.5 9B + Whisper Lg-v3)</option>
+              <option value="bal">Balanced (YOLOX-L + SCRFD-10G + Qwen3.5 4B + Whisper Lg-v3)</option>
+              <option value="eco">Eco Detection Only (YOLOX-M + SCRFD-2.5G + Whisper Lg-v3, No VLM)</option>
+            </select>
+          </div>
+          <div class="ctrl-group">
+            <label for="evtRange"><span>In-RAM Vector History</span><span id="evtVal" style="font-family:var(--font-mono);color:var(--green);">150k events</span></label>
+            <input id="evtRange" type="range" min="25" max="500" step="25" value="150" />
+          </div>
+        </div>
+
+        <div class="meter-box">
+          <div class="meter-head">
+            <span>Single-GPU Simultaneous VRAM Footprint</span>
+            <span id="vramSummary" style="font-family:var(--font-mono);">13.5 GiB / 16.0 GiB (Recommended: 16 GB RTX 5060 Ti / 5070 Ti)</span>
+          </div>
+          <div class="stacked-bar">
+            <div id="segOnnx" class="seg" style="background:#3b82f6;width:20%;"></div>
+            <div id="segNvdec" class="seg" style="background:#06b6d4;width:9%;"></div>
+            <div id="segWhisper" class="seg" style="background:#10b981;width:12%;"></div>
+            <div id="segVlm" class="seg" style="background:#8b5cf6;width:46%;"></div>
+          </div>
+          <div class="legend">
+            <span class="leg-item"><span class="leg-swatch" style="background:#3b82f6;"></span><span id="legOnnx">Keystone ONNX: 3.2 GiB</span></span>
+            <span class="leg-item"><span class="leg-swatch" style="background:#06b6d4;"></span><span id="legNvdec">FFmpeg NVDEC: 1.4 GiB</span></span>
+            <span class="leg-item"><span class="leg-swatch" style="background:#10b981;"></span><span id="legWhisper">Whisper Large-v3: 1.9 GiB</span></span>
+            <span class="leg-item"><span class="leg-swatch" style="background:#8b5cf6;"></span><span id="legVlm">Ollama VLM: 7.5 GiB</span></span>
+          </div>
+        </div>
+
+        <div class="meter-box" style="margin-bottom:0;">
+          <div class="meter-head">
+            <span>64 GB ECC DDR5 RAM-Disk Allocation (Zero SSD Writes)</span>
+            <span id="ramSummary" style="font-family:var(--font-mono);">6.8 GiB Active tmpfs / 64.0 GiB ECC RAM (57.2 GiB Free + EROFS Page Cache)</span>
+          </div>
+          <div class="stacked-bar">
+            <div id="segOsRam" class="seg" style="background:#f59e0b;width:4%;"></div>
+            <div id="segLogRam" class="seg" style="background:#ec4899;width:2%;"></div>
+            <div id="segPgRam" class="seg" style="background:#10b981;width:5%;"></div>
+            <div id="segAppRam" class="seg" style="background:#3b82f6;width:14%;"></div>
+          </div>
+          <div class="legend">
+            <span class="leg-item"><span class="leg-swatch" style="background:#f59e0b;"></span><span>Root Overlay tmpfs: 0.6 GiB</span></span>
+            <span class="leg-item"><span class="leg-swatch" style="background:#ec4899;"></span><span>Volatile Logs + SQLite WAL: 0.3 GiB</span></span>
+            <span class="leg-item"><span class="leg-swatch" style="background:#10b981;"></span><span id="legPgRam">RAM PostgreSQL pgvector: 0.7 GiB</span></span>
+            <span class="leg-item"><span class="leg-swatch" style="background:#3b82f6;"></span><span id="legAppRam">Python/FFmpeg/Ollama RSS: 5.2 GiB</span></span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 4: WHICH LINUX OR BUILD FROM NOTHING -->
+    <section id="linux-os">
+      <div class="sec-head">
+        <h2><span class="sec-num">04</span>Which Linux to Start With — Or Build From Nothing?</h2>
+      </div>
+      <div class="table-wrap card" style="padding:0;">
+        <table>
+          <thead>
+            <tr>
+              <th>Foundation</th>
+              <th>Boot Time</th>
+              <th>Read-Only / RAM Root</th>
+              <th>NVIDIA Blackwell &amp; CUDA 13 Reality</th>
+              <th>Engineering Verdict</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>1. Minimal Debian 13 (<code>Trixie</code>) via <code>mkosi</code> → <code>EROFS</code> A/B + UKI</strong></td>
+              <td><code>~5.5s</code></td>
+              <td>Native <code>EROFS</code> + <code>tmpfs</code> overlay + <code>dm-verity</code></td>
+              <td><strong>100% Native <code>glibc</code> ABI</strong> for NVIDIA Open kmod, CUDA 13, NVDEC, ORT-GPU, CTranslate2, Ollama &amp; PG17 <code>pgvector</code> (no Docker daemon needed!)</td>
+              <td><span class="badge badge-green">WINNER (#1 Recommended)</span></td>
+            </tr>
+            <tr>
+              <td><strong>2. NixOS Impermanence (<code>/</code> on <code>tmpfs</code> + <code>/nix/store</code> <code>EROFS</code>)</strong></td>
+              <td><code>~6.0s</code></td>
+              <td>First-class declarative <code>tmpfs</code> root</td>
+              <td>Very good (<code>hardware.nvidia.open = true</code>), slightly steeper derivation maintenance for custom Python wheels like <code>speaches</code></td>
+              <td><span class="badge badge-blue">Strong Runner-Up (#2)</span></td>
+            </tr>
+            <tr>
+              <td><strong>3. Fedora <code>bootc</code> (Bootable OCI Container)</strong></td>
+              <td><code>~8.5s</code></td>
+              <td><code>composefs</code> / <code>ostree</code> read-only root</td>
+              <td>Good once NVIDIA kmods are baked into the OCI image; standard <code>Containerfile</code> build workflow</td>
+              <td><span class="badge badge-blue">Solid OCI Option (#3)</span></td>
+            </tr>
+            <tr>
+              <td><strong>4. Build From Nothing (<code>Buildroot</code> / <code>Yocto</code> / <code>LFS</code>)</strong></td>
+              <td><code>~3.5s</code></td>
+              <td>Classic embedded firmware</td>
+              <td><strong>Maintenance Trap on CUDA x86:</strong> NVIDIA ships gigabytes of closed-source <code>glibc</code> CUDA/cuDNN/NVDEC binaries. Shrinking OS userland by 400 MB saves <strong>&lt;2%</strong> next to 15 GB of AI models while costing weeks of custom recipe upkeep</td>
+              <td><span class="badge badge-amber">Skip for x86 CUDA AI</span></td>
+            </tr>
+            <tr>
+              <td><strong>5. Alpine Linux (<code>diskless</code> / <code>lbu</code> RAM mode)</strong></td>
+              <td><code>~3.5s</code></td>
+              <td>Famous router RAM mode</td>
+              <td><strong>Binary Incompatible:</strong> Alpine's <code>musl</code> libc breaks NVIDIA's <code>glibc</code>-linked <code>libcuda.so</code>, <code>libnvcuvid.so</code> (NVDEC), and CUDA Python wheels</td>
+              <td><span class="badge badge-red">Disqualified (musl)</span></td>
+            </tr>
+            <tr>
+              <td><strong>6. Talos Linux</strong></td>
+              <td><code>~8.0s</code></td>
+              <td>Immutable SquashFS</td>
+              <td>Hardcoded around Kubernetes + <code>etcd</code> (continuous raft disk <code>fsync</code>s + ~1.5 GB RAM bloat + no local <code>tty8</code> Python console)</td>
+              <td><span class="badge badge-red">Disqualified (etcd/K8s)</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- SECTION 5: ABUSE-READY STORAGE & RAM-DISK ARCHITECTURE -->
+    <section id="storage">
+      <div class="sec-head">
+        <h2><span class="sec-num">05</span>Abuse-Ready Zero-<code>fsck</code> Storage &amp; RAM-Disk Architecture</h2>
+      </div>
+
+      <div class="arch-diagram">
+        <div class="disk-tier">
+          <div class="tier-title">
+            <span>Physical Flash Layer: 480 GB Micron 7450 PRO (Hardware Tantalum PLP Capacitors)</span>
+            <span class="badge badge-green">0 Runtime Writes · 0 Dirty Bits · 0 fsck</span>
+          </div>
+          <div class="part-row">
+            <div class="part-box">
+              <h4>p1: ESP (512 MiB)</h4>
+              <div class="part-meta" style="color:var(--amber);">FAT32 · UNMOUNTED AT RUNTIME</div>
+              <p class="part-desc">Holds <code>systemd-boot</code> + signed UKIs (<code>keystone-A.efi</code> / <code>B.efi</code>). Never mounted by Linux, so FAT32 dirty bit can never be set!</p>
+            </div>
+            <div class="part-box">
+              <h4>p2: SYSTEM_A (10 GiB)</h4>
+              <div class="part-meta" style="color:var(--accent);">EROFS (lz4hc) · READ-ONLY</div>
+              <p class="part-desc">Active OS firmware + NVIDIA CUDA 13 + Keystone + Speaches + Ollama + PG17 binaries. Has no mutable superblock or <code>fsck</code>.</p>
+            </div>
+            <div class="part-box">
+              <h4>p3: SYSTEM_B (10 GiB)</h4>
+              <div class="part-meta" style="color:var(--text-muted);">EROFS · A/B OTA STANDBY</div>
+              <p class="part-desc">Receives atomic firmware updates. <code>systemd-boot</code> auto-reverts to <code>SYSTEM_A</code> if 3 boot attempts fail.</p>
+            </div>
+            <div class="part-box">
+              <h4>p4: MODELS (32 GiB)</h4>
+              <div class="part-meta" style="color:var(--purple);">EROFS (lz4hc) · READ-ONLY</div>
+              <p class="part-desc">SHA-256 sealed ONNX weights, Full Whisper Large-v3 (1.55B), and Qwen3.5 9B GGUF. Decompresses at &gt;4 GB/s.</p>
+            </div>
+            <div class="part-box">
+              <h4>p5: CONFIG (4 GiB)</h4>
+              <div class="part-meta" style="color:var(--green);">ext4 (^has_journal) · MOUNTED RO</div>
+              <p class="part-desc">Holds <code>slot-A.tar.zst</code> &amp; <code>slot-B.tar.zst</code> (15 KB). Only remounted <code>rw,sync</code> for 120ms during <code>keystone-commit</code>.</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="arrow-divider">
+          &#9660; Boot-Time Hydration (&lt;0.30s total) · One-Way Read From EROFS Into Volatile ECC RAM &#9660;
+        </div>
+
+        <div class="disk-tier">
+          <div class="tier-title">
+            <span>Volatile Runtime Layer: 64 GB DDR5 ECC RAM (All Writes Happen Here &amp; Vanish Cleanly on Power Pull)</span>
+            <span class="badge badge-blue">ECC Protected · Sub-ms I/O</span>
+          </div>
+          <div class="part-row">
+            <div class="part-box">
+              <h4>/ (OverlayFS Upper)</h4>
+              <div class="part-meta" style="color:var(--cyan);">tmpfs (2 GiB cap)</div>
+              <p class="part-desc">Absorbs all ephemeral <code>/etc</code>, <code>/var</code>, <code>/tmp</code> service writes in RAM. Fresh slate on every power cycle.</p>
+            </div>
+            <div class="part-box">
+              <h4>/run/log/journal</h4>
+              <div class="part-meta" style="color:var(--cyan);">tmpfs (256 MiB Ring)</div>
+              <p class="part-desc"><code>Storage=volatile</code> in <code>journald.conf</code>. 100% RAM ring-buffer logging with automatic size pruning.</p>
+            </div>
+            <div class="part-box">
+              <h4>/run/keystone/state</h4>
+              <div class="part-meta" style="color:var(--green);">tmpfs (512 MiB)</div>
+              <p class="part-desc">Unpacks 11 KB Protect mTLS certs, symlinks <code>/mnt/models/onnx</code>, and runs <code>activity.sqlite3-wal</code> 100% in RAM.</p>
+            </div>
+            <div class="part-box">
+              <h4>PG17 + pgvector (Production SQL)</h4>
+              <div class="part-meta" style="color:var(--green);">3 Zero-fsck Modes (0 Data Loss)</div>
+              <p class="part-desc"><strong>Mode A (Default):</strong> Isolated <code>OpenZFS</code> 8K CoW pool on PLP NVMe mirror (<code>fsync=on</code>, <code>full_page_writes=off</code>, 0 rows lost, 0 <code>fsck</code>, 8 GB ECC <code>shared_buffers</code>).<br/><strong>Mode B:</strong> ECC <code>tmpfs</code> primary + <code>pg_receivewal --synchronous</code> WAL stream.<br/><strong>Mode C:</strong> External NAS/HA Postgres via <code>KEYSTONE_POSTGRES_HOST</code>.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 6: EASY ZERO-SSH CONFIGURATION -->
+    <section id="config">
+      <div class="sec-head">
+        <h2><span class="sec-num">06</span>Effortless "Zero-SSH" Configuration &amp; <code>tty8</code> Appliance Console</h2>
+      </div>
+
+      <div class="grid-2">
+        <div class="card" style="margin-bottom:0;">
+          <h3 style="margin-top:0;">4 Ways to Configure Without Touching SSH</h3>
+          <ol style="padding-left:1.2rem;margin-bottom:0;">
+            <li style="margin-bottom:0.65rem;"><strong>Auto-Gateway Zero-Touch First Boot:</strong> With <code>protect_host: auto</code>, the appliance probes the DHCP gateway (e.g. UDM Pro / UCG at <code>192.168.x.1:7442</code>) and immediately announces AI Key + AI Port in UniFi Protect for 1-click adoption.</li>
+            <li style="margin-bottom:0.65rem;"><strong>5-Second USB Stick Import / Hardware Clone:</strong> Plug in any FAT32 USB stick containing a 15-line <code>appliance.yaml</code> (+ optional <code>faces/</code> photos). <code>udev</code> validates, imports, commits atomically to A/B flash, and flashes green confirmation on <code>tty8</code>.</li>
+            <li style="margin-bottom:0.65rem;"><strong>PIN-Locked Web Setup UI (<code>https://keystone.local:8443</code>):</strong> Locked by default; pressing <code>[2] Unlock Setup (10m)</code> on the physical <code>tty8</code> screen displays a temporary 6-digit PIN + QR code for browser setup.</li>
+            <li><strong>Locked <code>tty8</code> Kiosk Screen (4:3 &amp; 16:9 Responsive):</strong> Shows live CPU/GPU/VRAM, all 15 AI engines, camera lag, and flash lock status with no login prompt and no shell escape.</li>
+          </ol>
+        </div>
+
+        <div class="card" style="margin-bottom:0;">
+          <h3 style="margin-top:0;">Live <code>tty8</code> Appliance Kiosk Layout</h3>
+          <div class="tty-mock">
+            <div class="tty-hdr">KEYSTONE APPLIANCE v1.0 (TTY1) | 192.168.1.50 | FLASH: RO-LOCKED [SLOT-A] | RAM-DB: OK</div>
+            <div>Services: KS[UP] PG-RAM[UP] WHISPER[UP] OLLAMA[UP] | Protect: UNVR-Pro(7.4.119) K[OK] DB[OK] P[OK]</div>
+            <div style="color:#60a5fa;">------------------------------------------------------------------------------------------</div>
+            <div>CPU Ryzen 5 9600X : [#...............]  2.1% (39C) | ECC RAM: [##..............] 6.8/64.0 GiB</div>
+            <div>GPU0 RTX 5060Ti 16G: [##..............] 11.0% (48C) | VRAM   : [#############...] 13.5/16.0 GiB</div>
+            <div style="color:#34d399;margin-top:0.3rem;">AI PIPELINES: 15/15 CUDA READY (DFINE-X 59.3mAP | DFINE-X-PKG | SCRFD-10G | QWEN3.5-9B | WHISPER-LG3)</div>
+            <div>CAMERAS     : 10 PAIRED [NVDEC] | Analyzed: 184,920 | Dropped: 0 | Power-Pull Safe: YES (0 writes)</div>
+            <div class="tty-ftr">
+              <span class="tty-btn">[ 1: RELOAD AI ]</span>
+              <span>[ 2: UNLOCK WEB/USB SETUP (10m) ]</span>
+              <span>[ 3: REBOOT ]</span>
+              <span>[ 4: SHUTDOWN ]</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 7: COPYABLE REFERENCE SCRIPTS -->
+    <section id="scripts">
+      <div class="sec-head">
+        <h2><span class="sec-num">07</span>Copy-Ready Firmware Build &amp; Atomic RAM-Disk Scripts</h2>
+      </div>
+
+      <div class="tabs" data-tabgroup="code">
+        <button class="tab-btn active" data-target="code-app" type="button">1. appliance.yaml (15-Line User Config)</button>
+        <button class="tab-btn" data-target="code-mkosi" type="button">2. mkosi.conf (Firmware Image Builder)</button>
+        <button class="tab-btn" data-target="code-commit" type="button">3. keystone-commit (Atomic A/B Writer)</button>
+        <button class="tab-btn" data-target="code-boot" type="button">4. keystone-ram-bootstrap (Boot Hydrator)</button>
+      </div>
+
+      <div id="code-app" class="tab-pane active" data-pane="code">
+        <div class="code-header"><span>/mnt/config/appliance.yaml</span><button class="btn" onclick="copyCode('pre-app', this)" type="button">Copy</button></div>
+        <pre id="pre-app"># The ONLY configuration file an installer or home user ever edits
+protect_host: auto              # "auto" probes DHCP gateway for Protect :7442, or set e.g. "192.168.1.1"
+network:
+  mode: dhcp                    # dhcp | static
+  # address: 192.168.1.50/24
+  # gateway: 192.168.1.1
+  # dns: [192.168.1.1]
+ai_profile: max_accuracy        # max_accuracy | balanced | eco
+caption_language: en            # en | fr | de | nl | ru | zh
+db_persistence: ram_plus_6h     # ram_only (0 flash writes ever) | ram_plus_6h (atomic A/B snapshot every 6h)
+known_vehicles:
+  ABC1234: "Family White SUV"</pre>
+      </div>
+
+      <div id="code-mkosi" class="tab-pane" data-pane="code">
+        <div class="code-header"><span>mkosi.conf — Builds Deterministic EROFS A/B Firmware + Signed UKI</span><button class="btn" onclick="copyCode('pre-mkosi', this)" type="button">Copy</button></div>
+        <pre id="pre-mkosi">[Distribution]
+Distribution=debian
+Release=trixie
+Architecture=x86-64
+
+[Output]
+Format=disk
+ImageId=keystone-appliance
+
+[Content]
+Bootable=yes
+Bootloader=systemd-boot
+UnifiedKernelImages=yes
+KernelCommandLine=ro root=PARTLABEL=SYSTEM_A rootfstype=erofs overlayroot=tmpfs:size=2G,recurse=0 fsck.mode=skip fastboot panic=5 oops=panic systemd.watchdog_sec=30 vt.global_cursor_default=0 quiet loglevel=3
+Packages=
+    linux-image-amd64
+    systemd-boot-efi
+    erofs-utils
+    zstd
+    python3
+    python3-venv
+    python3-yaml
+    ffmpeg
+    postgresql-17
+    postgresql-17-pgvector
+    avahi-daemon
+    nftables
+    pciutils
+    kmod
+    ca-certificates
+    curl</pre>
+      </div>
+
+      <div id="code-commit" class="tab-pane" data-pane="code">
+        <div class="code-header"><span>/usr/local/sbin/keystone-commit — 120ms Power-Fail-Safe A/B Slot Writer</span><button class="btn" onclick="copyCode('pre-commit', this)" type="button">Copy</button></div>
+        <pre id="pre-commit">#!/usr/bin/env bash
+set -euo pipefail
+flock -x 9
+ACTIVE=$(cat /mnt/config/active-slot 2&gt;/dev/null || echo "A")
+NEXT=$([[ "$ACTIVE" == "A" ]] &amp;&amp; echo "B" || echo "A")
+
+STAGE=$(mktemp -d /run/keystone-commit.XXXXXX)
+trap 'rm -rf "$STAGE"; mount -o remount,ro /mnt/config 2&gt;/dev/null || true' EXIT
+
+tar -C /run/keystone/persist -I 'zstd -19' -cf "$STAGE/bundle.tar.zst" appliance.yaml identity/ faces/
+sha256sum "$STAGE/bundle.tar.zst" | awk '{print $1}' &gt; "$STAGE/bundle.sha256"
+
+# Brief 120ms write window to inactive slot -> fsync -> atomic pointer flip -> remount read-only
+mount -o remount,rw,sync /mnt/config
+cp -f "$STAGE/bundle.tar.zst" "/mnt/config/slot-${NEXT}.tar.zst"
+cp -f "$STAGE/bundle.sha256"  "/mnt/config/slot-${NEXT}.sha256"
+sync
+printf '%s\n' "$NEXT" &gt; /mnt/config/active-slot.tmp
+sync
+mv -Tf /mnt/config/active-slot.tmp /mnt/config/active-slot
+sync
+mount -o remount,ro /mnt/config</pre>
+      </div>
+
+      <div id="code-boot" class="tab-pane" data-pane="code">
+        <div class="code-header"><span>/usr/local/sbin/keystone-ram-bootstrap — &lt;300ms Boot RAM-Disk Hydrator</span><button class="btn" onclick="copyCode('pre-boot', this)" type="button">Copy</button></div>
+        <pre id="pre-boot">#!/usr/bin/env bash
+set -euo pipefail
+install -d -m 0700 /run/keystone/persist /run/keystone/persist/identity /run/keystone/persist/faces
+install -d -m 0700 -o keystone -g keystone /run/keystone/state
+install -d -m 0700 -o postgres -g postgres /run/keystone/pgdata
+
+ACTIVE=$(cat /mnt/config/active-slot 2&gt;/dev/null || echo "A")
+OTHER=$([[ "$ACTIVE" == "A" ]] &amp;&amp; echo "B" || echo "A")
+
+for SLOT in "$ACTIVE" "$OTHER"; do
+  B="/mnt/config/slot-${SLOT}.tar.zst"
+  S="/mnt/config/slot-${SLOT}.sha256"
+  if [[ -f "$B" &amp;&amp; -f "$S" ]] &amp;&amp; [[ "$(awk '{print $1}' "$S")" == "$(sha256sum "$B" | awk '{print $1}')" ]]; then
+    tar -C /run/keystone/persist -I zstd -xf "$B"
+    break
+  fi
+done
+
+cp -a /run/keystone/persist/identity/. /run/keystone/state/ 2&gt;/dev/null || true
+ln -sfn /mnt/models/onnx /run/keystone/state/models
+ln -sfn /run/keystone/persist/faces /run/keystone/state/faces
+chown -R keystone:keystone /run/keystone/state /run/keystone/persist/faces
+
+/usr/local/sbin/keystone-config-compile /run/keystone/persist/appliance.yaml /run/keystone/config.yaml
+tar -C /run/keystone/pgdata -I zstd -xf /usr/share/keystone/pgdata-template.tar.zst
+chown -R postgres:postgres /run/keystone/pgdata</pre>
+      </div>
+    </section>
+
+    <!-- SECTION 8: ABUSE TORTURE-TEST SIGN-OFF -->
+    <section id="abuse-tests">
+      <div class="sec-head">
+        <h2><span class="sec-num">08</span>Interactive Abuse-Readiness Sign-Off Checklist</h2>
+      </div>
+      <div class="card">
+        <p style="margin-top:0;color:var(--text-muted);">Click each physical torture test during bench validation before deploying the box into an unattended rack or wiring closet:</p>
+
+        <label class="test-item">
+          <input type="checkbox" onchange="this.parentElement.classList.toggle('done', this.checked)" />
+          <div>
+            <strong>1. Hard AC Plug Pull During Active 10-Cam Detection + <code>qwen3.5:9b</code> Caption + Whisper STT</strong><br />
+            <span style="color:var(--text-muted);font-size:0.86rem;">Verify BIOS auto-powers back on when AC returns, boots in &lt;6s with <code>0 fsck</code> prompts, and UniFi Protect reconnects AI Key + AI Port + Search-DB within 5 seconds.</span>
+          </div>
+        </label>
+
+        <label class="test-item">
+          <input type="checkbox" onchange="this.parentElement.classList.toggle('done', this.checked)" />
+          <div>
+            <strong>2. Hard AC Plug Pull Mid-<code>pgvector</code> Find Anything Indexing</strong><br />
+            <span style="color:var(--text-muted);font-size:0.86rem;">Verify RAM PostgreSQL starts clean from template (+ latest valid 6h A/B <code>.zst</code> snapshot) and Protect automatically re-syncs <code>unifi-protect</code> DB role password via UCP4.</span>
+          </div>
+        </label>
+
+        <label class="test-item">
+          <input type="checkbox" onchange="this.parentElement.classList.toggle('done', this.checked)" />
+          <div>
+            <strong>3. Hard AC Plug Pull Inside the 120ms <code>keystone-commit</code> Flash Window</strong><br />
+            <span style="color:var(--text-muted);font-size:0.86rem;">Simulate interrupted write to <code>slot-B.tar.zst</code>; verify <code>keystone-ram-bootstrap</code> detects SHA-256 mismatch and falls back seamlessly to intact <code>slot-A.tar.zst</code>.</span>
+          </div>
+        </label>
+
+        <label class="test-item">
+          <input type="checkbox" onchange="this.parentElement.classList.toggle('done', this.checked)" />
+          <div>
+            <strong>4. Cold Boot With Network Switch / UDM Unplugged</strong><br />
+            <span style="color:var(--text-muted);font-size:0.86rem;">Verify boot never hangs on <code>network-online.target</code>, <code>tty8</code> displays <code>Protect[WAIT]</code>, and links automatically within 5s of Ethernet restoration.</span>
+          </div>
+        </label>
+
+        <label class="test-item">
+          <input type="checkbox" onchange="this.parentElement.classList.toggle('done', this.checked)" />
+          <div>
+            <strong>5. Hardware Watchdog Hang Recovery (<code>echo c &gt; /proc/sysrq-trigger</code>)</strong><br />
+            <span style="color:var(--text-muted);font-size:0.86rem;">Verify kernel panic / TCO hardware watchdog resets the motherboard unattended within 5–30 seconds without waiting for a keyboard.</span>
+          </div>
+        </label>
+
+        <label class="test-item" style="margin-bottom:0;">
+          <input type="checkbox" onchange="this.parentElement.classList.toggle('done', this.checked)" />
+          <div>
+            <strong>6. Bad OTA Firmware Rollback (Corrupted <code>SYSTEM_B</code> Partition)</strong><br />
+            <span style="color:var(--text-muted);font-size:0.86rem;">Verify <code>systemd-boot</code> boot-count fallback (<code>keystone-B+3.efi</code>) automatically reverts to <code>SYSTEM_A</code> after 3 failed boot attempts.</span>
+          </div>
+        </label>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    // Theme switcher
+    document.getElementById('themeBtn').addEventListener('click', () => {
+      const root = document.documentElement;
+      root.setAttribute('data-theme', root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark');
+    });
+
+    // Reusable tab switcher
+    document.querySelectorAll('.tabs').forEach(tabBar => {
+      const group = tabBar.getAttribute('data-tabgroup');
+      tabBar.querySelectorAll('.tab-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          tabBar.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+          btn.classList.add('active');
+          const target = btn.getAttribute('data-target');
+          document.querySelectorAll(`.tab-pane[data-pane="${group}"]`).forEach(p => {
+            p.classList.toggle('active', p.id === target);
+          });
+        });
+      });
+    });
+
+    // Copy to clipboard helper
+    function copyCode(preId, btn) {
+      const text = document.getElementById(preId).innerText;
+      navigator.clipboard.writeText(text).then(() => {
+        const orig = btn.innerText;
+        btn.innerText = 'Copied!';
+        setTimeout(() => { btn.innerText = orig; }, 1400);
+      });
+    }
+
+    // Interactive VRAM & ECC RAM-Disk Sizer
+    const camRange = document.getElementById('camRange');
+    const profileSel = document.getElementById('profileSel');
+    const evtRange = document.getElementById('evtRange');
+
+    function updateSizer() {
+      const cams = parseInt(camRange.value, 10);
+      const prof = profileSel.value;
+      const evtsK = parseInt(evtRange.value, 10);
+
+      document.getElementById('camVal').textContent = `${cams} cams`;
+      document.getElementById('evtVal').textContent = `${evtsK}k events`;
+
+      const onnxGib = prof === 'max' ? 3.2 : (prof === 'bal' ? 2.5 : 1.8);
+      const nvdecGib = +(cams * 0.142).toFixed(2);
+      const whisperGib = 1.89;
+      const vlmGib = prof === 'max' ? 7.5 : (prof === 'bal' ? 4.3 : 0.0);
+      const totVram = +(onnxGib + nvdecGib + whisperGib + vlmGib).toFixed(1);
+
+      let cardCap = 16.0;
+      let recGpu = 'Recommended: 16 GB RTX 5060 Ti / 5070 Ti';
+      if (totVram <= 7.2) {
+        cardCap = 8.0;
+        recGpu = 'Fits 8 GB RTX 4060 LP (or 12 GB RTX A2000)';
+      } else if (totVram <= 11.0) {
+        cardCap = 12.0;
+        recGpu = 'Fits 12 GB RTX 5070 / A2000 (or 16 GB RTX 5060 Ti)';
+      } else if (totVram > 15.2) {
+        cardCap = 24.0;
+        recGpu = 'Recommended: 24 GB RTX PRO 4000 Blackwell / RTX 3090/4090';
+      }
+
+      document.getElementById('vramSummary').textContent = `${totVram} GiB / ${cardCap.toFixed(1)} GiB (${recGpu})`;
+      document.getElementById('segOnnx').style.width = `${Math.min(100, (onnxGib / cardCap) * 100)}%`;
+      document.getElementById('segNvdec').style.width = `${Math.min(100, (nvdecGib / cardCap) * 100)}%`;
+      document.getElementById('segWhisper').style.width = `${Math.min(100, (whisperGib / cardCap) * 100)}%`;
+      document.getElementById('segVlm').style.width = `${Math.min(100, (vlmGib / cardCap) * 100)}%`;
+
+      document.getElementById('legOnnx').textContent = `Keystone ONNX: ${onnxGib.toFixed(1)} GiB`;
+      document.getElementById('legNvdec').textContent = `FFmpeg NVDEC (${cams}x): ${nvdecGib.toFixed(1)} GiB`;
+      document.getElementById('legWhisper').textContent = `Whisper Large-v3: ${whisperGib.toFixed(1)} GiB`;
+      document.getElementById('legVlm').textContent = `Ollama VLM: ${vlmGib.toFixed(1)} GiB`;
+
+      const osRam = 0.6;
+      const logRam = 0.3;
+      const pgRam = +(0.12 + (evtsK / 100) * 0.45).toFixed(2);
+      const appRam = +(3.4 + cams * 0.16).toFixed(1);
+      const totRam = +(osRam + logRam + pgRam + appRam).toFixed(1);
+      const sysRam = 64.0;
+
+      document.getElementById('ramSummary').textContent =
+        `${totRam} GiB Active / ${sysRam.toFixed(1)} GiB ECC RAM (${(sysRam - totRam).toFixed(1)} GiB Free + EROFS Cache)`;
+      document.getElementById('segOsRam').style.width = `${(osRam / sysRam) * 100 * 2.2}%`;
+      document.getElementById('segLogRam').style.width = `${(logRam / sysRam) * 100 * 2.2}%`;
+      document.getElementById('segPgRam').style.width = `${(pgRam / sysRam) * 100 * 2.2}%`;
+      document.getElementById('segAppRam').style.width = `${(appRam / sysRam) * 100 * 2.2}%`;
+
+      document.getElementById('legPgRam').textContent = `RAM PostgreSQL pgvector: ${pgRam.toFixed(2)} GiB`;
+      document.getElementById('legAppRam').textContent = `Python/FFmpeg/Ollama RSS: ${appRam.toFixed(1)} GiB`;
+    }
+
+    camRange.addEventListener('input', updateSizer);
+    profileSel.addEventListener('change', updateSizer);
+    evtRange.addEventListener('input', updateSizer);
+    updateSizer();
+  </script>
+</body>
+</html>

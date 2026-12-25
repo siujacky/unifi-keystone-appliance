@@ -1,0 +1,219 @@
+# Keystone AI Appliance — Default CUDA Flagship Configuration
+# Managed interactively from the physical monitor on tty1 ([4 / C : CONFIGURE]) or via keystone-config-ctl.
+
+state_dir: /state
+log_level: INFO
+
+controller:
+  host: "192.168.1.1"
+  trusted_peers: []
+  control_port: 7442
+  search_port: 7443
+  media_port: 7444
+  control_profile: device-service
+  auto_pin_tls: true
+
+device:
+  hostname: keystone
+  mgmt_port: 8080
+  discovery_enabled: true
+  username: ubnt
+  password: ubnt
+  sync_postgres_password: false
+
+aiport:
+  enabled: true
+  hostname: keystone-aiport
+  mgmt_port: 443
+  restream_tls: false
+  detector_variant: dfine_x
+  detector_threads: 2
+  detect_fps: 2.0
+  camera_motion_events: "off"
+  analyze_max_width: 960
+  snapshot_max_width: 1920
+  motion_crops: 2
+  motion_crop_types: [animal, person, vehicle]
+  motion_crop_clip_animals: true
+  confidence_threshold: 0.55
+  stationary_timeout_seconds: 12.0
+  reentry_seconds: 0
+  thumbnail_priority: [person, animal, package, vehicle]
+  audio_vad_enabled: true
+  audio_vad_model_dir: ""
+  audio_vad_auto_download: true
+  audio_vad_threads: 1
+  audio_vad_threshold: 0.55
+  audio_vad_min_speech_ms: 600
+  audio_vad_hangover_ms: 2000
+  audio_vad_max_event_seconds: 90
+  audio_vad_min_dbfs: -45.0
+  audio_vad_yamnet_verify: true
+  audio_vad_yamnet_threshold: 0.20
+  audio_alarms_enabled: true
+  audio_alarms_model_dir: ""
+  audio_alarms_auto_download: true
+  audio_alarms_threads: 1
+  audio_alarms_threshold: 0.35
+  audio_alarms_hop_ms: 480
+  audio_alarms_hangover_ms: 3500
+  audio_alarms_cooldown_ms: 5000
+  audio_alarms_max_event_seconds: 90
+  audio_alarms_min_dbfs: -42.0
+  flv_audio_header_timeout: 15
+  substream_discovery: true
+  animal_clip_verify: true
+  animal_clip_min_margin: -0.02
+  animal_clip_timeout_seconds: 2
+  animal_clip_cache_seconds: 8
+  package_enabled: true
+  package_quantization: x_fp16
+  package_model_dir: ""
+  package_auto_download: true
+  package_confidence_threshold: 0.45
+  package_clip_verify: true
+  package_clip_min_margin: 0.02
+  package_scan_interval_seconds: 2.0
+  package_threads: 2
+
+vision:
+  provider: disabled
+  base_url: http://127.0.0.1:11434
+  model: qwen3.5:9b
+  language: ""
+  keep_alive: "-1m"
+  timeout_seconds: 75
+  max_tokens: 220
+  reasoning_first: false
+  reasoning_max_tokens: 2048
+  num_ctx: 4096
+  max_image_side: 960
+  max_frames: 3
+  frame_layout: separate
+  max_concurrency: 1
+  process_past_deadline: true
+  cross_camera_context_seconds: 90
+  cross_camera_min_similarity: 0.62
+  cross_camera_relaxed_similarity: 0.35
+  cross_camera_max_sightings: 3
+
+acceleration:
+  enabled: true
+  provider: cuda
+  cpu_models: []
+  openvino_device: "AUTO:GPU,CPU"
+  openvino_precision: FP16
+  openvino_gpu_large_allocations: true
+  coreml_compute_units: CPUAndNeuralEngine
+  coreml_model_format: MLProgram
+  migraphx_precision: FP32
+  ffmpeg_hwaccel: auto
+  ffmpeg_device: /dev/dri/renderD128
+  ffmpeg_transcode: auto
+  ffmpeg_transcode_rc_mode: bitrate
+  ffmpeg_transcode_qp: 26
+  restart_on_gpu_loss: true
+  gpu_loss_max_restarts: 3
+  gpu_loss_window_minutes: 30
+
+embeddings:
+  enabled: true
+  backend: clip
+  model: openai-vit-l-14
+  auto_download: true
+  quantization: fp16
+  lazy_text_model: false
+  text_model_idle_unload_seconds: 0
+  threads: 4
+  retroactive_processing: true
+  retroactive_max_queued: 50
+  retroactive_batch_delay_ms: 0
+  max_objects_per_event: 8
+
+search:
+  language: en
+  auto_default_language: en
+  translation:
+    enabled: false
+    backend: dictionary
+    fallback_to_original: true
+    timeout_seconds: 5
+    cache_size: 256
+    ollama:
+      base_url: ""
+      model: ""
+
+faces:
+  enabled: true
+  auto_download: true
+  detector: scrfd_10g
+  det_size: 1024
+  recognizer: w600k_r50
+  threads: 2
+  min_det_score: 0.6
+  min_face_px: 40
+  min_similarity: 0.45
+  min_margin: 0.10
+  propagate: true
+  propagation_seconds: 90
+  propagation_min_similarity: 0.85
+  propagation_companion_min_similarity: 0.40
+  native_protect: true
+
+enhance:
+  enabled: true
+  backend: gfpgan
+  auto_download: true
+  preload: true
+  threads: 2
+  max_output_side: 512
+  jpeg_quality: 92
+  idle_unload_seconds: 0
+
+stt:
+  enabled: true
+  backend: openai
+  model: Systran/faster-whisper-large-v3
+  quantization: fp32
+  cuda_encoder: true
+  auto_download: true
+  language: ""
+  threads: 2
+  base_url: http://127.0.0.1:8000/v1
+  window_seconds: 0
+  timeout_seconds: 90
+  max_audio_seconds: 120
+
+lpr:
+  enabled: true
+  native_protect: true
+  detector: yolox_s
+  ocr_model: cct_s_v2
+  auto_download: true
+  threads: 2
+  min_det_score: 0.45
+  min_ocr_confidence: 0.65
+  min_plate_chars: 3
+  max_plate_chars: 10
+  min_plate_px: 24
+  max_frames: 6
+  stationary_cooldown_seconds: 3600
+  plate_formats: [us]
+  reader: local
+  openai_base_url: https://api.openai.com/v1
+  openai_model: ""
+  openai_api_key: ""
+  openai_max_crops: 3
+  openai_timeout_seconds: 20.0
+
+notifier:
+  webhook_url: ""
+  mqtt_host: ""
+  mqtt_port: 1883
+  mqtt_topic_prefix: keystone
+
+web:
+  enabled: true
+  bind_host: 127.0.0.1
+  port: 8088
+  allowed_clients: []

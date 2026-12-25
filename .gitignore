@@ -1,0 +1,85 @@
+# =============================================================================
+# unifi-keystone-appliance — Public Repository .gitignore
+# Protects all live credentials, mTLS adoption keys, DB data, & model weights.
+# =============================================================================
+
+# Live running upstream Keystone checkout & runtime state on the build host
+# (Public overlay files are tracked cleanly under host-overlay/ & appliance-installer/)
+/keystone/
+
+# Environment & runtime secrets (NEVER commit real .env files; commit *.example)
+.env
+.env.*
+**/.env
+**/.env.*
+!.env.example
+!**/.env.example
+!*.env.example
+
+# Live runtime configs
+config.yaml
+config.local.yaml
+**/config.yaml
+**/config.local.yaml
+!**/config.default.yaml
+!**/config.example.yaml
+!**/config.appliance.example.yaml
+
+# Mutual-TLS certificates, private keys, tokens, & identity backups
+*.key
+*.crt
+*.pem
+*.p12
+*.pfx
+*.csr
+device-state.json
+**/device-state.json
+*identity-backup*
+*.tar.gz
+state/
+state-aiport-*/
+**/state/
+**/state-aiport-*/
+
+# Databases & cached AI model weights
+pgdata/
+**/pgdata/
+ollama/
+**/ollama/
+whisper-cache/
+**/whisper-cache/
+models/
+**/models/
+*.onnx
+*.onnx.data
+*.gguf
+*.safetensors
+*.pt
+*.pth
+*.bin
+
+# Python / build / test caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+*.egg-info/
+
+# Local AI agent workspace rules & host-specific operational handover notes
+.claude/
+.agents/
+AGENTS.md
+AGENTS.local.md
+CLAUDE.md
+HANDOVER.md
+
+# OS / editor scratch files
+.DS_Store
+*~
+*.swp
+*.swo
+*.bak

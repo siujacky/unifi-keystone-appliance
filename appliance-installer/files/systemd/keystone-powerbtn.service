@@ -1,0 +1,16 @@
+[Unit]
+Description=Keystone Physical Power Button Hold & Voice/Beep Shutdown Daemon
+After=sound.target systemd-logind.service
+Wants=sound.target
+
+[Service]
+Type=simple
+Environment=KEYSTONE_SOUNDS_DIR=/opt/keystone/sounds
+Environment=KEYSTONE_CONSOLE_TTY=/dev/tty1
+Environment=KEYSTONE_APPLIANCE_STATE=/etc/keystone-appliance/appliance.json
+ExecStart=/usr/bin/python3 /usr/local/bin/keystone-powerbtn
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

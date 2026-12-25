@@ -1,0 +1,18 @@
+services:
+  postgres:
+    restart: always
+
+  keystone:
+    image: ghcr.io/seearms/keystone:${KEYSTONE_IMAGE_TAG:-latest}-cuda
+    restart: always
+    # CRITICAL: Must remain runtime: nvidia (CDI mode via /var/run/cdi/nvidia.yaml) for nvdriver (nvidia_rs).
+    # Never replace with gpus: all (legacy nvidia-container-cli hardcodes /dev/nvidia-uvm 237:0 and breaks CUDA).
+    runtime: nvidia
+    volumes:
+      - ./gpu_all/sitecustomize.py:/usr/local/lib/python3.12/site-packages/sitecustomize.py:ro
+    environment:
+      NVIDIA_VISIBLE_DEVICES: ${KEYSTONE_VISIBLE_DEVICES:-all}
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility,video
+      CUDA_DEVICE_ORDER: PCI_BUS_ID
+      KEYSTONE_ACCEL_PROVIDER: ${KEYSTONE_ACCEL_PROVIDER:-cuda}
+      KEYSTONE_AUTOCONFIG_MODE: ${KEYSTONE_AUTOCONFIG_MODE:-single-gpu-shared}

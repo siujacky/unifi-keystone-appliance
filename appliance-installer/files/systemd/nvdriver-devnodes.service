@@ -1,0 +1,15 @@
+[Unit]
+Description=Bind-mount nvidia_rs character devices onto /dev/nvidia*
+ConditionPathExists=/usr/local/sbin/nvdriver-bind-dev-nodes
+After=systemd-modules-load.service systemd-udev-trigger.service
+Before=docker.service containerd.service nvidia-cdi-refresh.service nvidia-persistenced.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 60); do [ -c /dev/nvidia-rs-rmapi-ctl ] && exit 0; sleep 1; done; exit 1'
+ExecStart=/usr/local/sbin/nvdriver-bind-dev-nodes --bind
+ExecStop=/usr/local/sbin/nvdriver-bind-dev-nodes --unbind
+
+[Install]
+WantedBy=multi-user.target

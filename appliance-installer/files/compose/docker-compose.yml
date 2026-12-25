@@ -1,0 +1,50 @@
+services:
+  postgres:
+    image: ghcr.io/seearms/keystone-postgres:${KEYSTONE_IMAGE_TAG:-latest}
+    container_name: keystone-postgres
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${KEYSTONE_PG_ADMIN_PASSWORD:?Set KEYSTONE_PG_ADMIN_PASSWORD in .env}
+      POSTGRES_DB: postgres
+      KEYSTONE_CONTROLLER_IP: ${KEYSTONE_CONTROLLER_IP:?Set KEYSTONE_CONTROLLER_IP in .env}
+      KEYSTONE_CONTROLLER_TRUSTED_PEERS: ${KEYSTONE_CONTROLLER_TRUSTED_PEERS:-}
+    volumes:
+      - ./pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d unifi-protect"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  keystone:
+    image: ghcr.io/seearms/keystone:${KEYSTONE_IMAGE_TAG:-latest}
+    container_name: keystone
+    network_mode: host
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    group_add:
+      - ${KEYSTONE_CONFIG_GID:-10001}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./state:/state
+      - ./config.yaml:/config/config.yaml:ro
+    environment:
+      KEYSTONE_CONFIG: /config/config.yaml
+      KEYSTONE_STATE_DIR: /state
+      KEYSTONE_DEVICE_ENABLED: ${KEYSTONE_DEVICE_ENABLED:-true}
+      KEYSTONE_CONTROLLER_HOST: ${KEYSTONE_CONTROLLER_IP:?Set KEYSTONE_CONTROLLER_IP in .env}
+      KEYSTONE_CONTROLLER_API_KEY: ${KEYSTONE_CONTROLLER_API_KEY:-}
+      KEYSTONE_CONTROLLER_API_FINGERPRINT: ${KEYSTONE_CONTROLLER_API_FINGERPRINT:-}
+      KEYSTONE_CONTROLLER_TRUSTED_PEERS: ${KEYSTONE_CONTROLLER_TRUSTED_PEERS:-}
+      KEYSTONE_DEVICE_ADVERTISE_IP: ${KEYSTONE_DEVICE_ADVERTISE_IP:-}
+      KEYSTONE_VISION_API_KEY: ${KEYSTONE_VISION_API_KEY:-}
+      KEYSTONE_DEVICE_SYNC_POSTGRES_PASSWORD: "true"
+      KEYSTONE_DEVICE_POSTGRES_ADMIN_URL: postgresql://postgres@127.0.0.1:5432/postgres
+      PGPASSWORD: ${KEYSTONE_PG_ADMIN_PASSWORD:?Set KEYSTONE_PG_ADMIN_PASSWORD in .env}

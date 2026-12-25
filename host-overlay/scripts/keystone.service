@@ -1,0 +1,21 @@
+[Unit]
+Description=Keystone Virtual AI Key & AI Port for UniFi Protect (Docker Compose + CUDA)
+After=network-online.target docker.service nvidia-cdi-refresh.service nvidia-persistenced.service
+Wants=network-online.target nvidia-cdi-refresh.service nvidia-persistenced.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/keystone
+ExecStartPre=/usr/bin/python3 /usr/local/bin/keystone-gpu-autoconfig
+ExecStart=/usr/bin/docker compose --project-directory /opt/keystone -f /opt/keystone/docker-compose.yml -f /opt/keystone/docker-compose.cuda.yml -f /opt/keystone/docker-compose.ollama.yml -f /opt/keystone/docker-compose.whisper.yml up -d
+ExecStartPost=-/usr/bin/python3 /usr/local/bin/keystone-vram-warmup --keystone-dir /opt/keystone
+ExecReload=/usr/bin/python3 /usr/local/bin/keystone-gpu-autoconfig
+ExecReload=/usr/bin/docker compose --project-directory /opt/keystone -f /opt/keystone/docker-compose.yml -f /opt/keystone/docker-compose.cuda.yml -f /opt/keystone/docker-compose.ollama.yml -f /opt/keystone/docker-compose.whisper.yml up -d --force-recreate keystone ollama whisper
+ExecReload=-/usr/bin/python3 /usr/local/bin/keystone-vram-warmup --keystone-dir /opt/keystone
+ExecStop=/usr/bin/docker compose --project-directory /opt/keystone -f /opt/keystone/docker-compose.yml -f /opt/keystone/docker-compose.cuda.yml -f /opt/keystone/docker-compose.ollama.yml -f /opt/keystone/docker-compose.whisper.yml stop
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

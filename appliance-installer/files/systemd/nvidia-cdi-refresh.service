@@ -1,0 +1,14 @@
+[Unit]
+Description=Generate & Patch NVIDIA CDI Spec (/var/run/cdi/nvidia.yaml) for nvdriver (nvidia_rs)
+After=systemd-modules-load.service systemd-udev-trigger.service nvdriver-devnodes.service
+Before=docker.service keystone.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/bin/mkdir -p /var/run/cdi
+ExecStart=/usr/bin/nvidia-ctk cdi generate --output=/var/run/cdi/nvidia.yaml
+ExecStartPost=/bin/sh -c 'if [ -x /usr/local/sbin/nvdriver-cdi-patch ] && [ -d /sys/module/nvidia_rs ]; then /usr/local/sbin/nvdriver-cdi-patch /var/run/cdi/nvidia.yaml; fi'
+
+[Install]
+WantedBy=multi-user.target

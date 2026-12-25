@@ -1,0 +1,26 @@
+[Unit]
+Description=Keystone AI Appliance Live Monitor & Full Interactive Configurator on tty1
+After=systemd-user-sessions.service plymouth-quit-wait.service getty-pre.target getty@tty1.service
+Wants=keystone.service
+Conflicts=getty@tty1.service
+
+[Service]
+Type=idle
+Environment=TERM=linux
+Environment=PYTHONUNBUFFERED=1
+Environment=KEYSTONE_DIR=/opt/keystone
+Environment=KEYSTONE_APPLIANCE_STATE=/etc/keystone-appliance/appliance.json
+ExecStart=/usr/bin/python3 /usr/local/bin/keystone-tty1-console --kiosk --interval 1.5
+ExecStartPost=-/bin/sh -c '/usr/bin/chvt 1 || true'
+StandardInput=tty
+StandardOutput=tty
+StandardError=journal
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target
