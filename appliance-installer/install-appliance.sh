@@ -40,6 +40,7 @@ INCLUDE_TURBO=1
 ALL_VLM=1
 OS_RELEASE_FILE="/etc/os-release"
 NVIDIA_RS_SYSFS="/sys/module/nvidia_rs"
+APT_SEQUOIA_DEFAULT="/usr/share/apt/default-sequoia.config"
 DRY_RUN=0
 # What --reinstall-nvdriver stopped itself and has to start again
 GPU_CONTAINERS=()
@@ -302,6 +303,11 @@ install_os_packages_apt() {
   local krel
   krel="$(uname -r)"
   say "Installing Debian/Ubuntu base toolchain, kernel headers (${krel}), ALSA audio, and UFW..."
+  if [ "$DRY_RUN" != "1" ] && [ -n "${APT_SEQUOIA_DEFAULT:-}" ] && [ -f "$APT_SEQUOIA_DEFAULT" ] \
+    && [ -f "/etc/apt/sources.list.d/cuda-debian12-${CUDA_REPO_ARCH}.list" ]; then
+    mv -f "/etc/apt/sources.list.d/cuda-debian12-${CUDA_REPO_ARCH}.list" \
+      "/etc/apt/sources.list.d/cuda-debian12-${CUDA_REPO_ARCH}.list.disabled"
+  fi
   run_cmd apt-get update -qq
   local -a hdr_meta=()
   if command -v apt-cache >/dev/null 2>&1; then
@@ -378,7 +384,7 @@ install_os_packages_apt() {
     # NVIDIA's debian12 repository also serves Debian 13 (its debian13 repository starts at branch 590).
     # Debian and Ubuntu name the same userspace packages differently.
     local cuda_distro="debian12"
-    local -a nv_userspace=(nvidia-smi libcuda1 libnvidia-ml1 libnvidia-encode1 libnvcuvid1 nvidia-persistenced firmware-nvidia-gsp)
+    local -a nv_userspace=(nvidia-driver-cuda libcuda1 libnvidia-ml1 libnvidia-encode1 libnvcuvid1 nvidia-persistenced firmware-nvidia-gsp)
     if [ "$DISTRO_FAMILY" = "ubuntu" ]; then
       cuda_distro="ubuntu2404"
       nv_userspace=(nvidia-headless-no-dkms-580 nvidia-utils-580 libnvidia-encode-580 libnvidia-decode-580)
@@ -388,6 +394,21 @@ install_os_packages_apt() {
       curl -fsSL "https://developer.download.nvidia.com/compute/cuda/repos/${cuda_distro}/${CUDA_REPO_ARCH}/cuda-keyring_1.1-1_all.deb" -o "$tmp_deb"
       dpkg -i "$tmp_deb"
       rm -f "$tmp_deb"
+      if [ -f "/etc/apt/sources.list.d/cuda-${cuda_distro}-${CUDA_REPO_ARCH}.list.disabled" ]; then
+        mv -f "/etc/apt/sources.list.d/cuda-${cuda_distro}-${CUDA_REPO_ARCH}.list.disabled" \
+          "/etc/apt/sources.list.d/cuda-${cuda_distro}-${CUDA_REPO_ARCH}.list"
+      fi
+      local sqv_policy="/etc/apt/keystone-sequoia-policy.conf"
+      if [ -n "${APT_SEQUOIA_DEFAULT:-}" ] && [ -f "$APT_SEQUOIA_DEFAULT" ]; then
+        # Debian 13+ APT 3.0 (sqv) rejects SHA-1 UID self-signatures after 2026-02-01, blocking NVIDIA's 2022
+        # debian12 cuda-keyring (EB693B30...3BF863CC) even though InRelease itself is SHA-256 signed. Scope the
+        # override strictly to installing & holding 580.178.04, then archive the debian12 source list so later
+        # 'apt update' / unattended-upgrades runs keep Debian's strict default policy with zero sqv errors.
+        sed 's/^sha1\.second_preimage_resistance.*/sha1.second_preimage_resistance = 2030-02-01/' \
+          "$APT_SEQUOIA_DEFAULT" > "$sqv_policy"
+        chmod 0644 "$sqv_policy"
+        export APT_SEQUOIA_CRYPTO_POLICY="$sqv_policy"
+      fi
       apt-get update -qq
       # nvidia-driver-pinning-580 only pins the branch, and apt would take the newest release of it. This file
       # name must sort before NVIDIA's /etc/apt/preferences.d/nvidia-driver-pin: for a version that several
@@ -403,17 +424,23 @@ PIN
         || die "apt could not install nvidia-driver-pinning-580 from the NVIDIA ${cuda_distro} repository"
       apt-get install -y --no-install-recommends "${nv_userspace[@]}" \
         || die "apt could not install the NVIDIA 580 userspace from the ${cuda_distro} repository: ${nv_userspace[*]}"
+      unset APT_SEQUOIA_CRYPTO_POLICY
+      if [ -f "$sqv_policy" ]; then rm -f "$sqv_policy"; fi
       ls /lib/firmware/nvidia/"${nv_version}"/gsp_*.bin >/dev/null 2>&1 \
         || die "apt did not install the NVIDIA ${nv_version} userspace with its GSP firmware (/lib/firmware/nvidia/${nv_version}/gsp_*.bin), the release nvidia_rs boots"
       # Pin installed NVIDIA userspace packages so unattended upgrades never break nvidia_rs ABI
       # (not the container toolkit, which is independent of the driver and must keep receiving fixes)
-      mapfile -t nv_pkgs < <(dpkg-query -W -f='${Package}\n' 'nvidia-*' 'libnvidia-*' 'libcuda*' 'libnvcuvid*' 'firmware-nvidia-*' 2>/dev/null | grep -Ev '^(nvidia-container|libnvidia-container)' | sort -u)
+      mapfile -t nv_pkgs < <(dpkg-query -W -f='${Package}:${db:Status-Status}\n' 'nvidia-*' 'libnvidia-*' 'libcuda*' 'libnvcuvid*' 'firmware-nvidia-*' 2>/dev/null | grep -E '^[^:]+(:installed)?$' | grep -Ev '^(nvidia-container|libnvidia-container)' | sort -u)
       if [ "${#nv_pkgs[@]}" -gt 0 ]; then
-        if apt-mark hold "${nv_pkgs[@]}" >/dev/null; then
+        if apt-mark hold "${nv_pkgs[@]%:installed}" >/dev/null; then
           ok "Pinned ${#nv_pkgs[@]} NVIDIA userspace packages via apt-mark hold"
         else
           warn "apt-mark hold failed: the NVIDIA userspace packages are NOT pinned against upgrades"
         fi
+      fi
+      if [ -n "${APT_SEQUOIA_DEFAULT:-}" ] && [ -f "$APT_SEQUOIA_DEFAULT" ] && [ -f "/etc/apt/sources.list.d/cuda-${cuda_distro}-${CUDA_REPO_ARCH}.list" ]; then
+        mv -f "/etc/apt/sources.list.d/cuda-${cuda_distro}-${CUDA_REPO_ARCH}.list" \
+          "/etc/apt/sources.list.d/cuda-${cuda_distro}-${CUDA_REPO_ARCH}.list.disabled"
       fi
     else
       printf '  [DRY-RUN] Pin the NVIDIA userspace to %s (/etc/apt/preferences.d/keystone-nvidia-userspace), apt-get install nvidia-driver-pinning-580, then %s (%s repo), check the %s GSP firmware, then apt-mark hold them\n' \
@@ -608,6 +635,34 @@ link_rust_tools_for_dkms() {
   done
 }
 
+# Also expose CARGO_HOME, RUSTUP_HOME, and /usr/local/bin through DKMS's build_environment hook so kernel
+# postinst jobs whose stripped PATH omits /usr/local/bin still find rustc and the bare-metal target stdlib.
+configure_dkms_rust_env() {
+  local cargo_home="${CARGO_HOME:-/root/.cargo}" rustup_home="${RUSTUP_HOME:-/root/.rustup}"
+  if [ "$DRY_RUN" = "1" ] || [ ! -x "${cargo_home}/bin/rustc" ]; then
+    return 0
+  fi
+  install -d -m 0755 /etc/dkms/framework.conf.d
+  cat > /etc/dkms/keystone-nvdriver-build.env <<EOF
+export CARGO_HOME="\${CARGO_HOME:-${cargo_home}}"
+export RUSTUP_HOME="\${RUSTUP_HOME:-${rustup_home}}"
+case ":\${PATH:-}:" in
+  *:/usr/local/bin:*) ;;
+  *) export PATH="/usr/local/bin:\${PATH:-/usr/sbin:/usr/bin:/sbin:/bin}" ;;
+esac
+case ":\${PATH}:" in
+  *:${cargo_home}/bin:*) ;;
+  *) export PATH="${cargo_home}/bin:\${PATH}" ;;
+esac
+EOF
+  chmod 0644 /etc/dkms/keystone-nvdriver-build.env
+  if ! grep -qs '^[[:space:]]*build_environment=' /etc/dkms/framework.conf /etc/dkms/framework.conf.d/*.conf 2>/dev/null; then
+    printf 'build_environment="/etc/dkms/keystone-nvdriver-build.env"\n' \
+      > /etc/dkms/framework.conf.d/keystone-nvdriver-env.conf
+    chmod 0644 /etc/dkms/framework.conf.d/keystone-nvdriver-env.conf
+  fi
+}
+
 # Rebuilding unbinds the GPUs and unloads nvidia_rs, which fails under running GPU containers.
 if [ "$SKIP_NVDRIVER" != "1" ] && [ "$REINSTALL_NVDRIVER" != "1" ] && [ -d "$NVIDIA_RS_SYSFS" ]; then
   ok "nvidia_rs is already loaded; keeping the running driver (--reinstall-nvdriver rebuilds it and stops the AI stack)"
@@ -616,6 +671,7 @@ if [ "$SKIP_NVDRIVER" != "1" ] && [ "$REINSTALL_NVDRIVER" != "1" ] && [ -d "$NVI
   fi
   link_rust_tools_for_dkms
   SKIP_NVDRIVER=1
+  configure_dkms_rust_env
 fi
 
 if [ "$SKIP_NVDRIVER" = "1" ]; then
@@ -645,6 +701,7 @@ else
       printf '  [DRY-RUN] Install rustup minimal toolchain into %s\n' "$RUSTUP_HOME"
     fi
   fi
+  configure_dkms_rust_env
   link_rust_tools_for_dkms
 
   NV_STAGE_DIR="/usr/src/nvdriver-0.4.0"
@@ -700,6 +757,7 @@ else
     (
       cd "$NV_STAGE_DIR"
       LOAD_DESKTOP_KMS=0 \
+      BUILD_BRIDGES=0 \
       AUTOLOAD=1 \
       CONFIGURE_MODPROBE=1 \
       CONFIGURE_UDEV=1 \

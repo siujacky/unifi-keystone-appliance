@@ -402,7 +402,7 @@ class PackagePlanTests(unittest.TestCase):
 
     def test_s1_10_nvidia_userspace_lists_per_distro(self) -> None:
         expected = {
-            "debian": ("debian12", "nvidia-smi libcuda1 libnvidia-ml1 libnvidia-encode1 libnvcuvid1 nvidia-persistenced firmware-nvidia-gsp"),
+            "debian": ("debian12", "nvidia-driver-cuda libcuda1 libnvidia-ml1 libnvidia-encode1 libnvcuvid1 nvidia-persistenced firmware-nvidia-gsp"),
             "ubuntu": ("ubuntu2404", "nvidia-headless-no-dkms-580 nvidia-utils-580 libnvidia-encode-580 libnvidia-decode-580"),
         }
         with tempfile.TemporaryDirectory() as td:
@@ -498,16 +498,21 @@ class PackagePlanTests(unittest.TestCase):
             """\
             ok() { printf 'OK %s\\n' "$*" >> "$LOG"; }
             warn() { printf 'WARN %s\\n' "$*" >> "$LOG"; }
-            # Answers like dpkg-query -W: the installed packages that match one of the glob patterns.
+            # Answers like dpkg-query -W with Package:Status-Status: installed packages plus virtual Provides:
+            # entries (empty status) and removed/uninstalled entries that apt-mark hold rejects.
             dpkg-query() {
-              local pkg pat
-              for pkg in nvidia-utils-580 libnvidia-compute-580 libcuda1 libnvcuvid1 firmware-nvidia-gsp \\
-                         nvidia-driver-pinning-580 nvidia-container-toolkit nvidia-container-toolkit-base \\
-                         libnvidia-container1 libnvidia-container-tools docker-ce firmware-linux-free; do
+              local entry pat pkg
+              for entry in nvidia-utils-580:installed libnvidia-compute-580:installed libcuda1:installed \\
+                           libnvcuvid1:installed firmware-nvidia-gsp:installed nvidia-driver-pinning-580:installed \\
+                           nvidia-container-toolkit:installed nvidia-container-toolkit-base:installed \\
+                           libnvidia-container1:installed libnvidia-container-tools:installed \\
+                           libcuda.so.1: libnvidia-ml.so.1: nvidia-driver-pinning:not-installed \\
+                           libnvidia-gpucomp-580.178.04:config-files docker-ce:installed firmware-linux-free:installed; do
+                pkg="${entry%%:*}"
                 for pat in "$@"; do
                   case "$pat" in -*) continue ;; esac
                   # shellcheck disable=SC2254
-                  case "$pkg" in $pat) printf '%s\\n' "$pkg"; break ;; esac
+                  case "$pkg" in $pat) printf '%s\\n' "$entry"; break ;; esac
                 done
               done
             }
@@ -647,11 +652,11 @@ class PackagePlanTests(unittest.TestCase):
               eval "$cmd() { printf '$cmd %s\\\\n' \\"\\$*\\" >> \\"\\$LOG\\"; }"
             done
             mktemp() { echo "$SANDBOX/tmp.deb"; }
-            dpkg-query() { printf '%s\\n' nvidia-smi libcuda1 firmware-nvidia-gsp nvidia-container-toolkit; }
+            dpkg-query() { printf '%s\\n' nvidia-driver-cuda:installed libcuda1:installed firmware-nvidia-gsp:installed libcuda.so.1: nvidia-container-toolkit:installed; }
             apt-get() {
               printf 'apt-get %s\\n' "$*" >> "$LOG"
               case "$*" in
-                *" nvidia-smi libcuda1 "*)
+                *" nvidia-driver-cuda libcuda1 "*)
                   "$REAL_CP" -p "$SANDBOX/staged/nvidia-smi" "$SANDBOX/installed-bin/nvidia-smi"
                   if [ -n "$APT_DELIVERS" ]; then
                     "$REAL_MKDIR" -p "$SANDBOX/lib/firmware/nvidia/$APT_DELIVERS"
@@ -691,7 +696,7 @@ class PackagePlanTests(unittest.TestCase):
         }
         return run_fragment(tmp, body, env=run_env)
 
-    USERSPACE_INSTALL = "apt-get install -y --no-install-recommends nvidia-smi libcuda1 libnvidia-ml1 libnvidia-encode1 libnvcuvid1 nvidia-persistenced firmware-nvidia-gsp"
+    USERSPACE_INSTALL = "apt-get install -y --no-install-recommends nvidia-driver-cuda libcuda1 libnvidia-ml1 libnvidia-encode1 libnvcuvid1 nvidia-persistenced firmware-nvidia-gsp"
     NO_FIRMWARE = "DIE apt did not install the NVIDIA 580.178.04 userspace with its GSP firmware"
     ALREADY = "OK NVIDIA userspace (nvidia-smi) already installed"
 
@@ -723,7 +728,7 @@ class PackagePlanTests(unittest.TestCase):
             # Once apt delivers the pinned release, the same re-run finishes the install: check, then hold.
             res, log = self._apt_run(tmp, sandbox, tooldir, body, delivers="580.178.04")
             self.assertEqual(res.returncode, 0, f"{res.stderr}{log}")
-            self.assertEqual(log[-3:], ["apt-mark hold firmware-nvidia-gsp libcuda1 nvidia-smi", "OK Pinned 3 NVIDIA userspace packages via apt-mark hold", "RETURNED"])
+            self.assertEqual(log[-3:], ["apt-mark hold firmware-nvidia-gsp libcuda1 nvidia-driver-cuda", "OK Pinned 3 NVIDIA userspace packages via apt-mark hold", "RETURNED"])
             self.assertLess(log.index(self.USERSPACE_INSTALL), len(log) - 3)
 
             # And from then on the finished install is left alone.
@@ -744,7 +749,7 @@ class PackagePlanTests(unittest.TestCase):
             order = [
                 log.index("apt-get install -y --no-install-recommends nvidia-driver-pinning-580"),
                 log.index(self.USERSPACE_INSTALL),
-                log.index("apt-mark hold firmware-nvidia-gsp libcuda1 nvidia-smi"),
+                log.index("apt-mark hold firmware-nvidia-gsp libcuda1 nvidia-driver-cuda"),
                 log.index("RETURNED"),
             ]
             self.assertEqual(order, sorted(order))
