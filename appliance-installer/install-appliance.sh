@@ -635,13 +635,20 @@ link_rust_tools_for_dkms() {
   done
 }
 
-# Also expose CARGO_HOME, RUSTUP_HOME, and /usr/local/bin through DKMS's build_environment hook so kernel
-# postinst jobs whose stripped PATH omits /usr/local/bin still find rustc and the bare-metal target stdlib.
+# Also expose CARGO_HOME, RUSTUP_HOME, and /usr/local/bin through DKMS's build_environment hook (DKMS 3.1+, e.g.
+# Debian 13) AND link fallback shims into /usr/bin where absent (for DKMS 3.0 on Ubuntu 24.04, which ignores
+# build_environment) so kernel postinst jobs with stripped PATH=/usr/sbin:/usr/bin:/sbin:/bin still find rustc.
 configure_dkms_rust_env() {
-  local cargo_home="${CARGO_HOME:-/root/.cargo}" rustup_home="${RUSTUP_HOME:-/root/.rustup}"
+  local cargo_home="${CARGO_HOME:-/root/.cargo}" rustup_home="${RUSTUP_HOME:-/root/.rustup}" tool dest
   if [ "$DRY_RUN" = "1" ] || [ ! -x "${cargo_home}/bin/rustc" ]; then
     return 0
   fi
+  for tool in cargo rustc rustup; do
+    dest="/usr/bin/${tool}"
+    if [ -x "${cargo_home}/bin/${tool}" ] && [ ! -e "$dest" ]; then
+      ln -sfn "${cargo_home}/bin/${tool}" "$dest"
+    fi
+  done
   install -d -m 0755 /etc/dkms/framework.conf.d
   cat > /etc/dkms/keystone-nvdriver-build.env <<EOF
 export CARGO_HOME="\${CARGO_HOME:-${cargo_home}}"
