@@ -969,8 +969,10 @@ HandleRebootKeyLongPress=ignore
 CONF
 
   # Ctrl+Alt+Del would reboot the appliance from the kiosk keyboard without a confirmation; 7 presses within
-  # 2 s would force a reboot
-  systemctl mask ctrl-alt-del.target || warn "ctrl-alt-del.target could not be masked: Ctrl+Alt+Del still reboots the appliance"
+  # 2 s would force a reboot (Arch pre-ships /etc/systemd/system/ctrl-alt-del.target -> reboot.target, needing --force)
+  systemctl mask ctrl-alt-del.target 2>/dev/null \
+    || systemctl mask --force ctrl-alt-del.target \
+    || warn "ctrl-alt-del.target could not be masked: Ctrl+Alt+Del still reboots the appliance"
   install -d -m 0755 /etc/systemd/system.conf.d
   printf '[Manager]\nCtrlAltDelBurstAction=none\n' > /etc/systemd/system.conf.d/10-keystone-ctrl-alt-del.conf
 
