@@ -505,6 +505,30 @@ class FirewallTests(HostCase):
                 self.assertEqual(self.deleted(), self.three("10.0.0.2"))
                 self.assertEqual(self.record(paths), {"controller_ip": "192.168.50.1", "trusted_peers": ""})
 
+    def test_a_prefix_typed_with_a_leading_zero_reaches_ufw_in_plain_decimal(self) -> None:
+        # iptables reads /024 as octal (a /20) and refuses /08; Python, pg_hba and the record read them as 24 and 8.
+        paths = self.host()
+        cfg_lib.apply_firewall(paths, self.settings(paths, trusted_peers="10.20.30.0/024, 10.0.0.0/08, fd00::/064"))
+        allowed = {rule.split()[2] for rule in self.ufw() if rule.startswith("allow from")}
+        self.assertEqual(allowed, {"192.168.50.1", "192.168.50.0/24", "10.20.30.0/24", "10.0.0.0/8", "fd00::/64"})
+        # Noted as typed when its allow failed, and deleted in plain decimal once it is taken out.
+        ok = cfg_lib.CmdResult(0, "", "")
+        self.runner.ufw_rule = lambda rule: cfg_lib.CmdResult(1, "", "ERROR: problem running") if "10.9.0.0/16" in rule else ok
+        cfg_lib.apply_firewall(paths, self.settings(paths, trusted_peers="10.9.0.0/016"))
+        self.assertEqual(self.record(paths)["unfinished"], [{"controller_ip": "192.168.50.1", "trusted_peers": "10.9.0.0/016"}])
+        self.ufw()
+        self.runner.ufw_rule = lambda _rule: ok
+        cfg_lib.apply_firewall(paths, self.settings(paths))
+        self.assertEqual(self.deleted(), self.three("10.20.30.0/24", "10.0.0.0/8", "fd00::/64", "10.9.0.0/16"))
+        # Only a prefix of one to three ASCII digits above zero is rewritten. Any other text of a record stays as
+        # it is and raises nothing here: an error would make the whole record count as unreadable, and none of its
+        # rules would go. Zero stays as well: as /0, a /000 written by hand would delete a rule for every source.
+        as_typed = ("10.0.0.5", "10.0.0.5/32", "10.0.0.0/0024", "fd00::5/0x40", "10.0.0.0/", "10.0.0.0/\u00b2", "10.0.0.0/2 4")
+        self.assertEqual([cfg_lib._ufw_source(src) for src in as_typed], list(as_typed))
+        zero = ("10.0.0.0/0", "10.0.0.0/00", "10.0.0.0/000", "fd00::/000")
+        self.assertEqual([cfg_lib._ufw_source(src) for src in zero], list(zero))
+        self.assertEqual([cfg_lib._ufw_source(src) for src in ("10.0.0.0/008", "10.0.0.0/08", "fd00::/064")], ["10.0.0.0/8", "10.0.0.0/8", "fd00::/64"])
+
     def test_an_ipv6_peer_respelled_without_its_host_bits_loses_its_first_rules(self) -> None:
         # ufw drops the host bits of an IPv4 network only: fd00::5/64 and fd00::/64 are two rules there.
         paths = self.host()
@@ -2172,7 +2196,7 @@ class CommandLineTests(HostCase):
         # .env, is the state of a first install and not a reason to stop.
         paths = self.host()
         text = paths.config_path.read_text(encoding="utf-8")
-        for host in ("protect.local", '""', ""):
+        for host in ("protect.local", '""', "", '"fd00::1"'):
             cfg_lib.update_env_file(paths.env_path, {"KEYSTONE_CONTROLLER_IP": ""})
             paths.config_path.write_text(re.sub(r"(?m)^  host:.*$", f"  host: {host}".rstrip(), text, count=1), encoding="utf-8")
             rc, _out, err = self.run_ctl(paths, "init")

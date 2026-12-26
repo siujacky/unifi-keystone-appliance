@@ -32,8 +32,12 @@ sys.dont_write_bytecode = True
 
 from test_appliance_installer import BIN_DIR, FILES_ROOT, INSTALLER_ROOT, load_module_from_path  # noqa: E402
 
-# The live variants sit next to the installer in the repository; a bundle on a new machine has none.
+# The live variants sit next to the installer on the build host. The repository does not carry that folder and
+# publishes edited copies in host-overlay/scripts: a clone is tested on those (test_review2_kiosk.py holds the
+# copies to the live scripts where both exist). A bundle on a new machine has neither.
 LIVE_SCRIPTS = INSTALLER_ROOT.parent / "keystone" / "scripts"
+if not (LIVE_SCRIPTS / "gpu-autoconfig.py").is_file():
+    LIVE_SCRIPTS = INSTALLER_ROOT.parent / "host-overlay" / "scripts"
 
 GPU_12GB = {
     "index": 0, "name": "RTX 5070", "uuid": "GPU-5070", "vram_mib": 12227.0, "bus_id": "01:00.0",
@@ -1033,6 +1037,185 @@ class PrefetchSnippetTests(unittest.TestCase):
         res = self.run_snippet()
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(self.lines(self.download_log), ["yolox_x.onnx"])
+
+
+# What sitecustomize.py has to register: (address, SHA-256). A changed address or digest must be a decision.
+FLAGSHIP_YOLOX_X = (
+    "https://huggingface.co/halffried/yolox/resolve/eb9884e95be3ba96f9cc32c547c641caeb389d9e/yolox_x.onnx",
+    "c892d7aaf1c4746d8a4d675bec669a4db4f434b4ee1efb654bc9b353379c7c55",
+)
+FLAGSHIP_DFINE_X = (
+    "https://huggingface.co/onnx-community/dfine_x_obj2coco-ONNX/resolve/4d3a85a6c29f55a5346fabaf9728f5f3751f947a/onnx/model_fp16.onnx",
+    "a0d904a9081d0856b2f6230607ebd3fe056cd144c9af6e6d7f0c43bb9777e4d0",
+)
+FLAGSHIP_PACKAGE = {
+    "x_fp16": {
+        "key": "x_fp16",
+        "filename": "dfine_x_obj365_fp16.onnx",
+        "rel_path": "onnx/model_fp16.onnx",
+        "url": "https://huggingface.co/onnx-community/dfine_x_obj365-ONNX/resolve/8b0ccdfc94d2a405acaaeceade13b6d2b4fccd16/onnx/model_fp16.onnx",
+        "sha256": "2abdf558041e63785b366b5dcd4e8a541b7d6908fe1c966a1306ec71a7a35ee2",
+        "size": 126_312_063,
+    },
+}
+FLAGSHIP_FACE_BASE = (
+    "https://huggingface.co/lithiumice/insightface/resolve/8c253c7565ac522f99c69317f2362700b89645c4/models/buffalo_l"
+)
+FLAGSHIP_FACE = {
+    "DETECTOR_MODELS:scrfd_10g": ("det_10g.onnx", "5838f7fe053675b1c7a08b633df49e7af5495cee0493c7dcf6697200b85b5b91"),
+    "RECOGNIZER_MODELS:w600k_r50": ("w600k_r50.onnx", "4c06341c33c2ca1f86781dab0e829f88ad5b64be9fba56e56bc9ebdefc619e43"),
+}
+
+# Stand-in for the three Keystone modules the registration touches. FaceModelSpec is upstream's, shortened to
+# what ensure_face_model() reads: the file name, the digest, the address, and `pack is None` for a direct file.
+# PackageModelSpec has upstream's fields and the decoder upstream's signature, so a keyword upstream refuses is
+# refused here as well; the stand-in decoder answers with what it was called with.
+REGISTRATION_KEYSTONE = {
+    "keystone/__init__.py": "",
+    "numpy.py": "",
+    "PIL/__init__.py": "Image = None\n",
+    "keystone/aiport_detector.py": """
+        YOLOX_URLS = {}
+        YOLOX_SHA256 = {}
+
+        class YoloxDetector:
+            def _detections(self, image, bounds, size, *, from_crop=False, confidence_threshold=None):
+                return ["upstream's decoder", self.variant, image, bounds, size, from_crop, confidence_threshold]
+
+        UPSTREAM_DECODER = YoloxDetector._detections
+
+        def _download_verified(url, dest, expected_sha256):
+            raise OSError("no network in tests")
+    """,
+    "keystone/aiport_package.py": """
+        from dataclasses import dataclass
+
+
+        @dataclass(frozen=True)
+        class PackageModelSpec:
+            key: str
+            filename: str
+            rel_path: str
+            url: str
+            sha256: str
+            size: int
+
+
+        PACKAGE_MODELS = {}
+    """,
+    "keystone/face.py": """
+        from dataclasses import dataclass
+        from pathlib import Path
+
+
+        @dataclass(frozen=True)
+        class FaceModelSpec:
+            pack: str | None
+            member: str
+            sha256: str
+
+            @property
+            def url(self) -> str:
+                if self.pack is None:
+                    return f"https://zoo.invalid/{self.member}"
+                return f"https://release.invalid/{self.pack}.zip"
+
+            @property
+            def filename(self) -> str:
+                return Path(self.member).name
+
+
+        def ensure_face_model(spec, model_dir, *, auto_download):
+            raise OSError("no network in tests")
+
+
+        DETECTOR_MODELS = {"scrfd_2.5g": FaceModelSpec("buffalo_m", "buffalo_m/det_2.5g.onnx", "0" * 64)}
+        RECOGNIZER_MODELS = {
+            "w600k_r50": FaceModelSpec(
+                "buffalo_m",
+                "buffalo_m/w600k_r50.onnx",
+                "4c06341c33c2ca1f86781dab0e829f88ad5b64be9fba56e56bc9ebdefc619e43",
+            ),
+        }
+    """,
+}
+
+REGISTRATION_PROBE = """
+import dataclasses, json, sys, types
+sys.path.insert(0, sys.argv[1])
+import sitecustomize  # as site.py imports it in the image: before anything of Keystone is imported
+from keystone import aiport_detector as ad, aiport_package as ap, face
+
+out = {"detectors": {name: [ad.YOLOX_URLS.get(name), ad.YOLOX_SHA256.get(name)] for name in sorted({*ad.YOLOX_URLS, *ad.YOLOX_SHA256})}}
+out["package"] = {name: dataclasses.asdict(spec) for name, spec in ap.PACKAGE_MODELS.items()}
+# D-FINE's output needs a decoder of its own; the other variants the console offers still go to upstream's.
+# Called as upstream calls it: the whole-image pass gives the threshold alone, the crop pass from_crop as well.
+decode = ad.YoloxDetector._detections
+out["decoder"] = [decode is not ad.UPSTREAM_DECODER] + [
+    decode(types.SimpleNamespace(variant=variant), "image", (1, 2, 3, 4), (5, 6), confidence_threshold=0.25, **crop)
+    for variant in ("yolox_x", "yolox_l", "yolox_m", "yolox_s") for crop in ({}, {"from_crop": True})
+]
+for table in ("DETECTOR_MODELS", "RECOGNIZER_MODELS"):
+    for name, spec in getattr(face, table).items():
+        out[f"{table}:{name}"] = [spec.pack, spec.filename, spec.sha256, spec.url]
+print(json.dumps(out))
+"""
+
+
+class FlagshipRegistrationTests(unittest.TestCase):
+    """Imports the shipped sitecustomize.py next to a stand-in keystone package and reads back what it registered."""
+
+    def registered(self, site_py: Path, accel: str = "") -> dict:
+        with tempfile.TemporaryDirectory() as td:
+            for rel, source in REGISTRATION_KEYSTONE.items():
+                target = Path(td) / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(textwrap.dedent(source), encoding="utf-8")
+            (Path(td) / "sitecustomize.py").write_text(site_py.read_text(encoding="utf-8"), encoding="utf-8")
+            env = {k: v for k, v in os.environ.items() if k != "KEYSTONE_ACCEL_PROVIDER"}
+            if accel:
+                env["KEYSTONE_ACCEL_PROVIDER"] = accel
+            res = subprocess.run(
+                [sys.executable, "-B", "-S", "-c", REGISTRATION_PROBE, td],
+                capture_output=True, text=True, cwd=td, env=env, timeout=60,
+            )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        # A registration that raises is only logged by sitecustomize.py; Keystone then refuses faces.detector.
+        # Its lines begin with "Flagship". The text is not searched as a whole: with the switch set, stderr
+        # holds an import error that names the temporary folder, whatever that is called.
+        self.assertEqual([line for line in res.stderr.splitlines() if line.startswith("Flagship ")], [], res.stderr)
+        return json.loads(res.stdout)
+
+    def test_flagship_models_are_registered_with_their_pinned_address_and_digest(self) -> None:
+        got = self.registered(FILES_ROOT / "gpu_all/sitecustomize.py")
+        # dfine_x and x_fp16 are the two that config.default.yaml names: every appliance loads them unless it is
+        # told otherwise. Whole tables: an entry too many, or one of upstream's written over, shows as well.
+        self.assertEqual(
+            got["detectors"],
+            {"yolox_x": [[FLAGSHIP_YOLOX_X[0], 640], FLAGSHIP_YOLOX_X[1]], "dfine_x": [[FLAGSHIP_DFINE_X[0], 640], FLAGSHIP_DFINE_X[1]]},
+        )
+        self.assertEqual(got["package"], FLAGSHIP_PACKAGE)
+        self.assertEqual(got["decoder"], [True] + [
+            ["upstream's decoder", variant, "image", [1, 2, 3, 4], [5, 6], from_crop, 0.25]
+            for variant in ("yolox_x", "yolox_l", "yolox_m", "yolox_s") for from_crop in (False, True)
+        ])
+        for key, (filename, digest) in FLAGSHIP_FACE.items():
+            # pack None: a direct file. The cache name and the digest are what an existing cache is matched by,
+            # and the first twelve digits of the digest are part of the tag of every stored face embedding.
+            self.assertEqual(got[key], [None, filename, digest, f"{FLAGSHIP_FACE_BASE}/{filename}"], key)
+        # Upstream's own entries stay as they are, and nothing else is registered.
+        self.assertEqual(got["DETECTOR_MODELS:scrfd_2.5g"], ["buffalo_m", "det_2.5g.onnx", "0" * 64, "https://release.invalid/buffalo_m.zip"])
+        self.assertEqual(sorted(got), ["DETECTOR_MODELS:scrfd_10g", "DETECTOR_MODELS:scrfd_2.5g", "RECOGNIZER_MODELS:w600k_r50", "decoder", "detectors", "package"])
+        # The container sets the switch (docker-compose.cuda.yml); the registrations may not depend on it. With
+        # it the file goes on to its CUDA patches, which end at the first Keystone module the stand-in lacks.
+        self.assertEqual(self.registered(FILES_ROOT / "gpu_all/sitecustomize.py", accel="cuda"), got)
+
+    def test_the_copies_of_sitecustomize_in_this_repository_are_the_same_file(self) -> None:
+        shipped = (FILES_ROOT / "gpu_all/sitecustomize.py").read_bytes()
+        for other in ("keystone", "host-overlay"):
+            copy = INSTALLER_ROOT.parent / other / "gpu_all" / "sitecustomize.py"
+            if copy.is_file():  # a bundle on a new machine has neither
+                self.assertEqual(copy.read_bytes(), shipped, str(copy))
 
 
 class PrefetchStatusAndWhisperTests(unittest.TestCase):

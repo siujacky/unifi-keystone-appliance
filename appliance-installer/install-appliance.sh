@@ -372,11 +372,12 @@ install_os_packages_apt() {
   write_pre_blacklist_for_nvdriver
   # The 580 release whose GSP firmware nvidia_rs boots by default. It has no entry for the newest 580 release.
   local nv_version="580.178.04"
-  # A run that the firmware check below stopped leaves nvidia-smi and this installer's pin file behind. The
-  # next run must repeat the install, the check and the hold, not report the userspace as installed.
+  # A run that apt or the firmware check below stopped can leave nvidia-smi and this installer's pin file behind.
+  # The next run must repeat the install, the check and the hold, not report the userspace as installed.
   local nv_unfinished=0
   if [ -f /etc/apt/preferences.d/keystone-nvidia-userspace ] \
-    && ! compgen -G "/lib/firmware/nvidia/${nv_version}/gsp_*.bin" >/dev/null; then
+    && { ! compgen -G "/lib/firmware/nvidia/${nv_version}/gsp_*.bin" >/dev/null \
+      || [[ "$(apt-mark showhold 2>/dev/null)" != *nvidia-driver* ]]; }; then
     nv_unfinished=1
   fi
   if [ "$nv_unfinished" = "1" ] || ! command -v nvidia-smi >/dev/null 2>&1; then
@@ -445,6 +446,9 @@ PIN
     else
       printf '  [DRY-RUN] Pin the NVIDIA userspace to %s (/etc/apt/preferences.d/keystone-nvidia-userspace), apt-get install nvidia-driver-pinning-580, then %s (%s repo), check the %s GSP firmware, then apt-mark hold them\n' \
         "$nv_version" "${nv_userspace[*]}" "$cuda_distro" "$nv_version"
+      if [ -n "${APT_SEQUOIA_DEFAULT:-}" ] && [ -f "$APT_SEQUOIA_DEFAULT" ]; then
+        printf '  [DRY-RUN] Accept the SHA-1 signature on the key of that repository for this step, and switch the repository off behind it\n'
+      fi
     fi
   else
     ok "NVIDIA userspace (nvidia-smi) already installed"
@@ -635,17 +639,23 @@ link_rust_tools_for_dkms() {
   done
 }
 
-# Also expose CARGO_HOME, RUSTUP_HOME, and /usr/local/bin through DKMS's build_environment hook (DKMS 3.1+, e.g.
-# Debian 13) AND link fallback shims into /usr/bin where absent (for DKMS 3.0 on Ubuntu 24.04, which ignores
-# build_environment) so kernel postinst jobs with stripped PATH=/usr/sbin:/usr/bin:/sbin:/bin still find rustc.
+# Also expose CARGO_HOME, RUSTUP_HOME, and /usr/local/bin through DKMS's build_environment hook (DKMS 3.3.0+) AND
+# link fallback shims into /usr/bin where absent (for the DKMS 3.0 and 3.2 of Debian 12, Ubuntu 24.04 and Debian 13,
+# which ignore build_environment) so kernel postinst jobs with stripped PATH=/usr/sbin:/usr/bin:/sbin:/bin still
+# find rustc.
 configure_dkms_rust_env() {
   local cargo_home="${CARGO_HOME:-/root/.cargo}" rustup_home="${RUSTUP_HOME:-/root/.rustup}" tool dest
-  if [ "$DRY_RUN" = "1" ] || [ ! -x "${cargo_home}/bin/rustc" ]; then
+  if [ "$DRY_RUN" = "1" ]; then
+    [ "$DISTRO_FAMILY" = "arch" ] || printf '  [DRY-RUN] Link cargo, rustc and rustup from %s/bin into /usr/bin, where no program of that name is: apt gives DKMS a PATH without /usr/local/bin\n' "$cargo_home"
+    printf '  [DRY-RUN] With rustc in %s/bin, write /etc/dkms/keystone-nvdriver-build.env and set it as build_environment= of DKMS (3.3.0 and later), unless another is set\n' "$cargo_home"
     return 0
   fi
+  [ -x "${cargo_home}/bin/rustc" ] || return 0
   for tool in cargo rustc rustup; do
     dest="/usr/bin/${tool}"
-    if [ -x "${cargo_home}/bin/${tool}" ] && [ ! -e "$dest" ]; then
+    # Not on Arch: its DKMS reads build_environment, and pacman refuses to install its rust or rustup package
+    # over a file that no package owns
+    if [ "$DISTRO_FAMILY" != "arch" ] && [ -x "${cargo_home}/bin/${tool}" ] && [ ! -e "$dest" ]; then
       ln -sfn "${cargo_home}/bin/${tool}" "$dest"
     fi
   done
@@ -775,10 +785,14 @@ else
     )
     # The driver of this tree is installed now. A tree that a killed --reinstall-nvdriver left set aside belonged
     # to the one it replaced: a later run must not put that back. Renamed before it is removed, as above: half of
-    # it under the name of the tree to keep is what the next --reinstall-nvdriver would put back.
+    # it under the name of the tree to keep is what the next --reinstall-nvdriver would put back. And so is the
+    # whole of it: where it cannot be renamed (a leftover that stays) its removal is tried under its own name.
+    # Only there can a part of it stay under that name, when that removal fails part way or is cut short: the
+    # driver is installed, so the run goes on and says what is left, unless the signal ended the run as well.
     rm -rf "${NV_STAGE_ASIDE}.gone" || true
-    [ ! -d "$NV_STAGE_ASIDE" ] || mv -T "$NV_STAGE_ASIDE" "${NV_STAGE_ASIDE}.gone" || true
+    [ ! -d "$NV_STAGE_ASIDE" ] || mv -T "$NV_STAGE_ASIDE" "${NV_STAGE_ASIDE}.gone" || rm -rf "$NV_STAGE_ASIDE" || true
     rm -rf "${NV_STAGE_ASIDE}.gone" || true
+    [ ! -d "$NV_STAGE_ASIDE" ] || warn "${NV_STAGE_ASIDE}, left by an earlier run, could not be removed. Remove it by hand: the next --reinstall-nvdriver would take it for the source tree of the loaded driver"
 
     if command -v dkms >/dev/null 2>&1 && [ -f "${NV_STAGE_DIR}/dkms.conf" ]; then
       dkms add -m nvdriver -v 0.4.0 2>/dev/null || true
@@ -969,7 +983,7 @@ HandleRebootKeyLongPress=ignore
 CONF
 
   # Ctrl+Alt+Del would reboot the appliance from the kiosk keyboard without a confirmation; 7 presses within
-  # 2 s would force a reboot (Arch pre-ships /etc/systemd/system/ctrl-alt-del.target -> reboot.target, needing --force)
+  # 2 s would force a reboot (systemd's preset can have linked the target to reboot.target, needing --force)
   systemctl mask ctrl-alt-del.target 2>/dev/null \
     || systemctl mask --force ctrl-alt-del.target \
     || warn "ctrl-alt-del.target could not be masked: Ctrl+Alt+Del still reboots the appliance"

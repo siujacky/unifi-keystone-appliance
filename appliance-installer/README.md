@@ -23,10 +23,10 @@ From this repository on the build host:
 ```bash
 cd appliance-installer
 
-# Standard lightweight bundle (~650 KB — clones nvdriver & downloads fresh AI models from Hugging Face during install)
+# Standard lightweight bundle (~650 KB — clones nvdriver & downloads the AI models during install: Hugging Face, GitHub and the Ollama registry)
 ./build-bundle.sh
 
-# Include local ../nvdriver source tree (carries local Blackwell RTX 5070 / 620.85.02 patches!)
+# Include the local nvdriver checkout that lies next to this repository (../../nvdriver from here; carries local Blackwell RTX 5070 / 620.85.02 patches!)
 ./build-bundle.sh --include-local-nvdriver
 
 # Bundle that also carries the local nvdriver + all cached ONNX, Whisper & Ollama weights. Needs root (the
@@ -62,7 +62,7 @@ With `--install-dir <path>` the appliance lives in that directory instead of `/o
 
 ### What `install-appliance.sh` Installs Automatically
 1. **Headless Boot & Toolchain:** Sets `multi-user.target` (`0 MiB` GUI VRAM waste), installs kernel headers (on Debian also the headers metapackage, so that the next kernel update brings its headers), DKMS, Docker CE + Compose v2, `nvidia-container-toolkit`, ALSA audio utilities, and UFW.
-2. **Open-Source Rust GPU Driver (`nvdriver` / `nvidia_rs.ko`):** Blacklists `nouveau` & stock `nvidia.ko`, installs the NVIDIA headless CUDA/NVML userspace + GSP firmware (pinned and held on Debian and Ubuntu; on Arch the repository's `nvidia-utils`, not held), installs `rustup` bare-metal target and links `cargo`, `rustc` and `rustup` into `/usr/local/bin` so that DKMS can rebuild the driver at a kernel update, compiles & installs `nvidia_rs.ko` + `nvidia_rs_modeset.ko` + `nvidia_rs_drm.ko`, registers DKMS, binds `/dev/nvidia*`, and patches `/var/run/cdi/nvidia.yaml` (`runtime: nvidia`). On Debian and Ubuntu the NVIDIA userspace is pinned to exactly `580.178.04`, because `nvidia_rs` boots the GSP firmware of that release and cannot boot the newest 580 release, which apt would install otherwise.
+2. **Open-Source Rust GPU Driver (`nvdriver` / `nvidia_rs.ko`):** Blacklists `nouveau` & stock `nvidia.ko`, installs the NVIDIA headless CUDA/NVML userspace + GSP firmware (pinned and held on Debian and Ubuntu; on Arch the repository's `nvidia-utils`, not held), installs `rustup` bare-metal target and links `cargo`, `rustc` and `rustup` into `/usr/local/bin` and `/usr/bin` (on Arch only the former) so that DKMS can rebuild the driver at a kernel update (an unattended one too), compiles & installs `nvidia_rs.ko` + `nvidia_rs_modeset.ko` + `nvidia_rs_drm.ko`, registers DKMS, binds `/dev/nvidia*`, and patches `/var/run/cdi/nvidia.yaml` (`runtime: nvidia`). On Debian and Ubuntu the NVIDIA userspace is pinned to exactly `580.178.04`, because `nvidia_rs` boots the GSP firmware of that release and cannot boot the newest 580 release, which apt would install otherwise. On Debian 13 the NVIDIA repository is on during this step only and stays behind as `/etc/apt/sources.list.d/cuda-debian12-*.list.disabled`: its key signs itself with SHA-1, which `apt` refuses there and the installer accepts for this step.
 3. **All 15 GPU AI Models Pre-Downloaded & SHA-256 Verified (`/opt/keystone`):**
    - `D-FINE-X Obj2COCO FP16` (`59.3%` mAP) + `YOLOX-X` (`99M`)
    - `D-FINE-X Obj365 FP16` (`x_fp16`, `49.5%` Objects365 AP package detector)
@@ -102,7 +102,7 @@ Plug any **4:3 (`80x25+`)** or **16:9 (`120x34+`..`320x90`)** monitor and USB ke
 ## 5. Running the Automated Verification Suite
 
 ```bash
-cd appliance-installer
+cd appliance-installer   # from the root of the repository
 python3 -B -m unittest discover -s tests -v
 ```
 
@@ -194,5 +194,5 @@ The fields are read-only, with the reason and the current address on screen, whe
 * The files from before each change are in `/etc/keystone-appliance/network-backup/` (the newest ten), the result of the last change in `/etc/keystone-appliance/network-last-apply.json`.
 * Over SSH, `keystone-config-ctl set ... --apply-network` stops when the session arrives through the interface it is to change; `--yes` goes ahead.
 * After a change on the command line run `sudo systemctl reload keystone.service`, so that Keystone announces the new address. `tty1` does this itself.
-* The firewall step (every save on `tty1` that changes the hostname, the Protect address, the trusted peers or the SSH and LAN-web switches, `[ Apply Network & Firewall Rules Now ]`, and `--apply-network`) notes the Protect address and the trusted peers it set rules for in `/etc/keystone-appliance/firewall-synced.json`. The next one deletes the rules of a console or peer that the settings no longer name. A step in which a rule failed leaves that note as it is and adds what it let in or may have let in, so that those rules go as well once a step succeeds. Rules made before that file existed are not known to it and stay. ufw itself is never switched on or off by the appliance.
+* The firewall step (every save on `tty1` that changes the hostname, the Protect address, the trusted peers or the SSH and LAN-web switches, `[ Apply Network & Firewall Rules Now ]`, and `--apply-network`) notes the Protect address and the trusted peers it set rules for in `/etc/keystone-appliance/firewall-synced.json`. The next one deletes the rules of a console or peer that the settings no longer name. A step in which a rule failed leaves that note as it is and adds what it let in, and every IPv4 source it tried to let in, so that those rules go as well once a step succeeds; an IPv6 peer whose rule failed is not noted, and a rule ufw stored for it all the same has to be deleted by hand. Rules made before that file existed are not known to it and stay. ufw itself is never switched on or off by the appliance.
 * To hand an interface taken over under `networkd` back to Netplan or to its own `.network` file: `sudo rm /etc/systemd/network/05-keystone-appliance.network`, then `sudo networkctl reload` and `sudo networkctl reconfigure <interface>`, or reboot. `ifupdown` and NetworkManager keep the interface all along.

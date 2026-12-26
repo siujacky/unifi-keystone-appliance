@@ -1584,7 +1584,8 @@ class WideOnNewerConsolesTests(unittest.TestCase):
         con = Console(self, setup_completed=True)
         for code in (0x1F6CB, 0x1F5A5, 0x1F321, 0x1F6E1, 0x1F000, 0x1F0A1, 0x2630, 0x268A, 0x1D300, 0x1D360,
                      0x1F700, 0x1F780, 0x1F800, 0x1F900, 0x1FA00,  # one of each block the last range covers
-                     0x1F02B, 0x1F0F5, 0x1F5FA, 0x1FA6D):  # the last one that only its range stops
+                     0x1F02B, 0x1F0F5, 0x1F5FA, 0x1FA6D,  # the last one that only its range stops
+                     0x1F6C6):  # and the first one that only the last range stops
             with self.subTest(code=f"U+{code:04X}"):
                 self.assertEqual(con.tui._one_cell(f"cam {chr(code)} x"), "cam ? x")
         for code in (0x2014, 0xE9, 0x26A0, 0x2764, 0x2192):  # one cell on every console: they stay

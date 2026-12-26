@@ -31,14 +31,20 @@ from unittest import mock
 
 from test_appliance_installer import BIN_DIR, INSTALLER_ROOT, load_module_from_path, strip_ansi
 
-# keystone/scripts sits beside the installer folder in the repo. An extracted bundle has no such folder.
-KEYSTONE_SCRIPTS = INSTALLER_ROOT.parent / "keystone" / "scripts"
+# keystone/scripts sits beside the installer folder on the build host. The repository does not carry it and
+# publishes edited copies of the same scripts in host-overlay/scripts: a clone is tested on those. An extracted
+# bundle has neither folder.
+LIVE_SCRIPTS = INSTALLER_ROOT.parent / "keystone" / "scripts"
+PUBLISHED_SCRIPTS = INSTALLER_ROOT.parent / "host-overlay" / "scripts"
+KEYSTONE_SCRIPTS = LIVE_SCRIPTS if (LIVE_SCRIPTS / "keystone-console.py").is_file() else PUBLISHED_SCRIPTS
 TTY8_CONSOLE = KEYSTONE_SCRIPTS / "keystone-console.py"
 INSTALL_POWERBTN = KEYSTONE_SCRIPTS / "install-powerbtn.sh"
 LIVE_POWERBTN_UNIT = KEYSTONE_SCRIPTS / "keystone-powerbtn.service"
 APPLIANCE_POWERBTN = BIN_DIR / "keystone-powerbtn.py"
 
-needs_keystone_scripts = unittest.skipUnless(TTY8_CONSOLE.is_file(), "no keystone/scripts beside the installer folder")
+needs_keystone_scripts = unittest.skipUnless(
+    TTY8_CONSOLE.is_file(), "neither keystone/scripts nor host-overlay/scripts beside the installer folder"
+)
 
 _SEQ = itertools.count()
 BUTTON_RE = re.compile(r"\[ ([^\]]+?) \]")
@@ -1485,10 +1491,72 @@ class LivePowerButtonDaemonTests(_PowerButtonDaemonChecks, unittest.TestCase):
         drawn, _naps = self.keep_banner_draws(self.load(), "SHUTTING DOWN")
         self.assertEqual(drawn, ["SHUTTING DOWN"] * 4)
 
+    def test_a_mixer_program_that_cannot_be_started_stops_neither_the_daemon_nor_the_shutdown(self) -> None:
+        # The published copy of this script runs on machines without alsa-utils. run_daemon() and
+        # announce_and_shutdown() both call the mixer first: uncaught, the error ended the daemon at every start.
+        for error in (FileNotFoundError(2, "No such file or directory"), PermissionError(13, "Permission denied"), OSError(12, "Cannot allocate memory")):
+            with self.subTest(error=type(error).__name__):
+                mod = self.load()
+                asked: list = []
+
+                def run(cmd, error=error, asked=asked, **kwargs):
+                    asked.append((cmd[0], kwargs.get("check")))
+                    raise error
+
+                mod.subprocess = types.SimpleNamespace(run=run, DEVNULL=subprocess.DEVNULL)
+                self.assertIsNone(mod.unmute_analog_mixer())
+                self.assertEqual(asked, [("/usr/bin/amixer", False)], "one try is enough where the program cannot be started")
+        # Where it can be started, every control is set, whatever the program answers.
+        mod = self.load()
+        controls: list = []
+        mod.subprocess = types.SimpleNamespace(
+            run=lambda cmd, **_kwargs: controls.append(cmd[5]) or subprocess.CompletedProcess(cmd, 1), DEVNULL=subprocess.DEVNULL
+        )
+        mod.unmute_analog_mixer()
+        self.assertEqual(controls, ["Master", "Headphone", "Front", "PCM"])
+
     def test_the_hold_of_the_unit_is_what_the_banner_names(self) -> None:
         # The banner text is fixed, so it is right only for the one second the unit asks for.
         unit = LIVE_POWERBTN_UNIT.read_text(encoding="utf-8")
         self.assertIn("keystone-powerbtn --hold-seconds 1.0\n", unit)
+
+
+class PublishedScriptCopiesTests(unittest.TestCase):
+    """host-overlay/scripts holds the live scripts with the lines that name the site replaced. Read only."""
+
+    # What a line of a published copy may differ in: the folder, the two card constants, the example addresses.
+    SITE_LINE = re.compile(r'/opt/keystone|^(KNOWN_4060_UUID|KEYSTONE_PINNED_UUID) = ""$|"192\.168\.1\.(1|50)"')
+    # What only a build host's own script holds: a home folder, a card's UUID, an address that is no example.
+    SITE_VALUE = re.compile(
+        r"/home/|GPU-[0-9a-f]{8}-|(?<!\d)(?<!\d\.)(?!127\.0\.0\.1\b|0\.0\.0\.0\b|192\.168\.1\.(?:1|50)\b)\d{1,3}(?:\.\d{1,3}){3}(?!\.?\d)"
+    )
+
+    def test_published_copies_do_not_name_a_build_host(self) -> None:
+        # Equal lines pass the comparison below, so a copy made with cp would pass it whole. This one reads the
+        # published folder alone: it runs in a clone as well.
+        if not PUBLISHED_SCRIPTS.is_dir():
+            self.skipTest("no host-overlay/scripts beside the installer folder")
+        for copy in sorted(p for p in PUBLISHED_SCRIPTS.iterdir() if p.is_file()):
+            for number, line in enumerate(copy.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                self.assertNotRegex(line, self.SITE_VALUE, f"{copy.name}:{number}")
+
+    def test_published_copies_are_the_live_scripts_but_for_the_lines_that_name_the_site(self) -> None:
+        if not ((LIVE_SCRIPTS / "keystone-console.py").is_file() and PUBLISHED_SCRIPTS.is_dir()):
+            self.skipTest("needs keystone/scripts and host-overlay/scripts beside the installer folder")
+        compared = []
+        for copy in sorted(PUBLISHED_SCRIPTS.iterdir()):
+            live = LIVE_SCRIPTS / copy.name
+            if not (copy.is_file() and live.is_file()):
+                continue  # a file that only the published folder has, such as a unit for the tty8 console
+            ours, theirs = live.read_text(encoding="utf-8").splitlines(), copy.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(theirs), len(ours), f"{copy.name}: lines were added or removed")
+            for number, (a, b) in enumerate(zip(ours, theirs), 1):
+                if a != b:
+                    self.assertRegex(b, self.SITE_LINE, f"{copy.name}:{number} differs from keystone/scripts")
+            compared.append(copy.name)
+        # The scripts the tests of this folder load are among them: a renamed copy would be compared with nothing.
+        for name in ("gpu-autoconfig.py", "install-powerbtn.sh", "keystone-console.py", "keystone-powerbtn.py", "vram-warmup.py"):
+            self.assertIn(name, compared)
 
 
 @needs_keystone_scripts
@@ -1512,10 +1580,10 @@ class LivePowerButtonInstallTests(unittest.TestCase):
     def test_kp06_ctrl_alt_del_is_masked_before_the_daemon_reload(self) -> None:
         cmds = self.commands()
         reload_idx = self.index(cmds, "systemctl daemon-reload")
-        mask_idx = self.index(cmds, "systemctl mask ctrl-alt-del.target")
+        mask_idx = self.index(cmds, "systemctl mask --force ctrl-alt-del.target")  # over the link of systemd's preset
         self.assertLess(mask_idx, reload_idx)
-        # Under set -e a refused mask (the path already exists) must not stop the script before the units are enabled.
-        self.assertRegex(cmds[mask_idx], r"^systemctl mask ctrl-alt-del\.target \|\| echo '\[WARN\] .*' >&2$")
+        # Under set -e a refused mask (a file is there) must not stop the script before the units are enabled.
+        self.assertRegex(cmds[mask_idx], r"^systemctl mask --force ctrl-alt-del\.target \|\| echo '\[WARN\] .*' >&2$")
         mkdir_idx = self.index(cmds, "install -d -m 0755 /etc/systemd/system.conf.d")
         burst_idx = self.index(cmds, "printf '[Manager]\\nCtrlAltDelBurstAction=none\\n' > /etc/systemd/system.conf.d/")
         self.assertLess(mkdir_idx, burst_idx)

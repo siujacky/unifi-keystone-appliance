@@ -23,13 +23,15 @@ usage() {
 Usage: ./build-bundle.sh [OPTIONS]
 
 Options:
-  --include-local-nvdriver     Bundle sibling ../nvdriver source (excluding target/ & .git/)
-                               so local Blackwell RTX 5070 / 620.85.02 patches transfer offline
+  --include-local-nvdriver     Bundle the nvdriver checkout that lies next to this repository (../../nvdriver
+                               from this folder; excluding target/ & .git/) so local Blackwell RTX 5070 /
+                               620.85.02 patches transfer offline
   --nvdriver-dir <path>        Override local nvdriver checkout path
   --include-cached-models      Also bundle the ONNX/Whisper/Ollama model caches (run as root). This saves the
                                model downloads only: OS packages, the Rust toolchain and the container
                                images still need Internet on the new computer
   --keystone-dir <path>        Override the local Keystone directory the model caches are read from
+                               (default: ../keystone from this folder)
   --output <file.tar.zst>      Custom output archive path (default: ./dist/keystone-nvdriver-appliance.tar.zst)
   -h, --help                   Show help
 EOF

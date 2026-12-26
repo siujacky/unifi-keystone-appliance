@@ -160,6 +160,8 @@ class DryRunGuardTests(unittest.TestCase):
             stubs = {name: logging_stub(name) for name in MUTATING_TOOLS}
             stubs["mokutil"] = MOKUTIL_STUB
             stubs["pacman"] = PACMAN_STUB
+            # A query, made on a machine that has this installer's pin file.
+            stubs["apt-mark"] = '[ "$*" = showhold ] || ' + logging_stub("apt-mark")
             loaded, fresh = driver_state_args(tmp)
             variants = (
                 fresh,
@@ -289,7 +291,7 @@ class OptionParsingTests(unittest.TestCase):
                 ("--pin", "12ab"),
                 ("--controller-ip", "unifi.local"),
                 ("--controller-ip", "999.1.1.1"),
-                ("--controller-ip", "192.168.14"),
+                ("--controller-ip", "192.168.10"),
                 ("--advertise-ip", "256.1.1.1"),
                 ("--advertise-ip", "10.0.0.5/24"),
             ):
@@ -303,7 +305,7 @@ class OptionParsingTests(unittest.TestCase):
         # keystone_config_lib validates with ipaddress.IPv4Address; the up-front check must not disagree.
         samples = (
             "192.168.10.1", "0.0.0.0", "255.255.255.255", "10.0.0.255", "256.0.0.1", "1.2.3", "1.2.3.4.5",
-            "01.2.3.4", "192.168.014.1", "a.b.c.d", "1..2.3", "1.2.3.-4", "1.2.3.4x",
+            "01.2.3.4", "192.168.010.1", "a.b.c.d", "1..2.3", "1.2.3.-4", "1.2.3.4x",
         )
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -648,9 +650,14 @@ class PackagePlanTests(unittest.TestCase):
             warn() { printf 'WARN %s\\n' "$*" >> "$LOG"; }
             die() { printf 'DIE %s\\n' "$*" >> "$LOG"; exit 1; }
             write_pre_blacklist_for_nvdriver() { :; }
-            for cmd in curl gpg dpkg rm install chmod apt-mark; do
+            for cmd in curl gpg dpkg rm install chmod; do
               eval "$cmd() { printf '$cmd %s\\\\n' \\"\\$*\\" >> \\"\\$LOG\\"; }"
             done
+            apt-mark() {
+              if [ "$*" = showhold ]; then [ ! -e "$SANDBOX/held" ] || cat "$SANDBOX/held"; return 0; fi
+              printf 'apt-mark %s\\n' "$*" >> "$LOG"
+              [ "$1" != hold ] || printf '%s\\n' "${@:2}" >> "$SANDBOX/held"
+            }
             mktemp() { echo "$SANDBOX/tmp.deb"; }
             dpkg-query() { printf '%s\\n' nvidia-driver-cuda:installed libcuda1:installed firmware-nvidia-gsp:installed libcuda.so.1: nvidia-container-toolkit:installed; }
             apt-get() {
@@ -661,7 +668,8 @@ class PackagePlanTests(unittest.TestCase):
                   if [ -n "$APT_DELIVERS" ]; then
                     "$REAL_MKDIR" -p "$SANDBOX/lib/firmware/nvidia/$APT_DELIVERS"
                     : > "$SANDBOX/lib/firmware/nvidia/$APT_DELIVERS/gsp_ga10x.bin"
-                  fi ;;
+                  fi
+                  return "${FAILS_BEHIND_IT:-0}" ;;
               esac
             }
             """
@@ -682,10 +690,10 @@ class PackagePlanTests(unittest.TestCase):
             shutil.copy2(sandbox / "staged/nvidia-smi", sandbox / "installed-bin/nvidia-smi")
             (sandbox / "lib/firmware/nvidia" / userspace_of).mkdir(parents=True)
             (sandbox / "lib/firmware/nvidia" / userspace_of / "gsp_ga10x.bin").write_bytes(b"\0")
-        return sandbox, make_tool_dir(tmp, tools=("uname", "grep", "sort", "cat", "ls"))
+        return sandbox, make_tool_dir(tmp, tools=("uname", "grep", "sort", "cat", "ls", "sed"))
 
     @staticmethod
-    def _apt_run(tmp: Path, sandbox: Path, tooldir: Path, body: str, *, delivers: str, dry: bool = False):
+    def _apt_run(tmp: Path, sandbox: Path, tooldir: Path, body: str, *, delivers: str, dry: bool = False, env: dict[str, str] | None = None):
         run_env = {
             "PATH": f"{tooldir}{os.pathsep}{sandbox / 'installed-bin'}",
             "SANDBOX": str(sandbox),
@@ -693,6 +701,7 @@ class PackagePlanTests(unittest.TestCase):
             "DRY": "1" if dry else "0",
             "REAL_CP": shutil.which("cp") or "/bin/cp",
             "REAL_MKDIR": shutil.which("mkdir") or "/bin/mkdir",
+            **(env or {}),
         }
         return run_fragment(tmp, body, env=run_env)
 
@@ -737,6 +746,37 @@ class PackagePlanTests(unittest.TestCase):
             self.assertEqual(log[-2:], [self.ALREADY, "RETURNED"])
             self.assertFalse([ln for ln in log if "nvidia" in ln and ln.startswith(("apt-get install", "apt-mark ", "dpkg "))], log)
 
+            # Until the firmware goes missing: the step is repeated then, though the packages are on hold.
+            shutil.rmtree(sandbox / "lib/firmware")
+            res, log = self._apt_run(tmp, sandbox, tooldir, body, delivers="580.178.04")
+            self.assertEqual((res.returncode, self.USERSPACE_INSTALL in log), (0, True), f"{res.stderr}{log}")
+
+    def test_s1_10_a_run_that_apt_ended_behind_the_unpacking_is_repeated(self) -> None:
+        # A package's own script failed (a full /boot): nvidia-smi and the firmware are there, the hold is not.
+        body = self._apt_fragment()
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            sandbox, tooldir = self._apt_machine(tmp, "unpacked")
+            res, log = self._apt_run(tmp, sandbox, tooldir, body, delivers="580.178.04", env={"FAILS_BEHIND_IT": "100"})
+            self.assertEqual(res.returncode, 1, log)
+            self.assertTrue(log[-1].startswith("DIE apt could not install the NVIDIA 580 userspace"), log)
+            self.assertTrue((sandbox / "installed-bin/nvidia-smi").is_file() and (sandbox / "lib/firmware/nvidia/580.178.04").is_dir())
+            # The operator's own holds are none of the userspace: this installer never holds the container toolkit.
+            (sandbox / "held").write_text("linux-image-amd64\nnvidia-container-toolkit\n", encoding="utf-8")
+            res, log = self._apt_run(tmp, sandbox, tooldir, body, delivers="580.178.04", dry=True)
+            self.assertIn("[DRY-RUN] Pin the NVIDIA userspace to 580.178.04 ", res.stdout, "a dry run says what the next run does")
+            res, log = self._apt_run(tmp, sandbox, tooldir, body, delivers="580.178.04")
+            self.assertEqual(res.returncode, 0, f"{res.stderr}{log}")
+            self.assertIn("apt-mark hold firmware-nvidia-gsp libcuda1 nvidia-driver-cuda", log)
+            res, log = self._apt_run(tmp, sandbox, tooldir, body, delivers="580.178.04")
+            self.assertEqual(log[-2:], [self.ALREADY, "RETURNED"], res.stderr)
+            # A finished Ubuntu: of the packages on hold there, the pinning package alone has nvidia-driver in its name.
+            (sandbox / "held").write_text("libnvidia-encode-580\nnvidia-driver-pinning-580\nnvidia-utils-580\n", encoding="utf-8")
+            ubuntu = body.replace("DISTRO_FAMILY=debian\n", "DISTRO_FAMILY=ubuntu\n")
+            self.assertNotEqual(ubuntu, body)
+            res, log = self._apt_run(tmp, sandbox, tooldir, ubuntu, delivers="580.178.04")
+            self.assertEqual(log[-2:], [self.ALREADY, "RETURNED"], res.stderr)
+
     def test_s1_10_good_install_and_foreign_userspace_are_treated_as_before(self) -> None:
         body = self._apt_fragment()
         pin_file = "etc/apt/preferences.d/keystone-nvidia-userspace"
@@ -773,6 +813,107 @@ class PackagePlanTests(unittest.TestCase):
                         self.assertEqual(log[-2:], [self.ALREADY, "RETURNED"])
                         self.assertFalse([ln for ln in log if "nvidia" in ln and ln.startswith(("apt-get install", "apt-mark ", "dpkg "))], log)
                         self.assertFalse((sandbox / pin_file).exists())
+
+    SQV_DEFAULT = (
+        "[hash_algorithms]\n"
+        "sha1.second_preimage_resistance = 2026-02-01    # Extend the expiry for legacy repositories\n"
+        "sha224 = 2026-02-01\n"
+    )
+
+    SHA1_LINE = "[DRY-RUN] Accept the SHA-1 signature on the key of that repository for this step, and switch the repository off behind it\n"
+
+    def _sqv_fragment(self) -> str:
+        """_apt_fragment() where apt refuses a repository whose key signs itself with SHA-1, as NVIDIA's does (Debian 13,
+        the release with a default-sequoia.config): `apt-get update` fails while that list is on, but for a policy
+        named in APT_SEQUOIA_CRYPTO_POLICY. The model keeps a copy of the policy it was given."""
+        more = textwrap.dedent(
+            """\
+            APT_SEQUOIA_DEFAULT="$SANDBOX/usr/share/apt/default-sequoia.config"
+            LIST="$SANDBOX/etc/apt/sources.list.d/cuda-debian12-x86_64.list"
+            # The real rm and mv, for paths in the sandbox only; anything else stops the harness.
+            inside() { local a; for a in "$@"; do [[ "$a" == -* || "$a" == "$SANDBOX"/* ]] || exit 98; done; }
+            rm() { inside "$@"; "$REAL_RM" "$@"; }
+            mv() { inside "$@"; "$REAL_MV" "$@"; }
+            # The list is a conffile of the keyring package: dpkg writes it once, and not again where it was renamed.
+            dpkg() { [ -e "$SANDBOX/keyring" ] || : > "$LIST"; : > "$SANDBOX/keyring"; }
+            eval "model_$(declare -f apt-get)"
+            apt-get() {
+              if [ "$1" = update ]; then
+                "$REAL_RM" -f "$SANDBOX/index"
+                if [ -e "$LIST" ] && [ -e "$APT_SEQUOIA_DEFAULT" ]; then
+                  # The real apt-get is a program of its own: it sees the variable only when that is exported.
+                  [[ "$(declare -p APT_SEQUOIA_CRYPTO_POLICY 2>/dev/null)" == "declare -x "* ]] || { printf 'REFUSED\\n' >> "$LOG"; return 100; }
+                  "$REAL_CP" "$APT_SEQUOIA_CRYPTO_POLICY" "$SANDBOX/policy-seen"
+                fi
+                [ ! -e "$LIST" ] || : > "$SANDBOX/index"
+              fi
+              case "$*" in
+                # NVIDIA's repository alone has it, and apt knows it from an update with the list on.
+                *" nvidia-driver-pinning-580") [ -e "$LIST" ] && [ -e "$SANDBOX/index" ] || return 100 ;;
+                *" nvidia-driver-cuda libcuda1 "*) [ "$USERSPACE_RC" = 0 ] || return "$USERSPACE_RC" ;;
+              esac
+              model_apt-get "$@"
+            }
+            """
+        )
+        body = self._apt_fragment()
+        call = "install_os_packages_apt\nprintf 'RETURNED\\n' >> \"$LOG\"\n"
+        self.assertTrue(body.endswith(call))
+        return body[: -len(call)] + more + call.replace("RETURNED\\n'", "RETURNED policy=[%s]\\n' \"${APT_SEQUOIA_CRYPTO_POLICY:-}\"")
+
+    def test_s1_10_debian_13_accepts_nvidias_sha1_key_for_this_install_only(self) -> None:
+        body = self._sqv_fragment()
+        # The model names a file of its own. With another name here, all of this is passed over without a word.
+        self.assertIn('\nAPT_SEQUOIA_DEFAULT="/usr/share/apt/default-sequoia.config"\n', script_text())
+        on, off = ["cuda-debian12-x86_64.list"], ["cuda-debian12-x86_64.list.disabled"]
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+
+            def run(sandbox: Path, tooldir: Path, **kwargs):
+                env = {"REAL_RM": shutil.which("rm") or "/bin/rm", "REAL_MV": shutil.which("mv") or "/bin/mv", "USERSPACE_RC": "0"}
+                env.update(kwargs.pop("env", {}))
+                res, log = self._apt_run(tmp, sandbox, tooldir, body, delivers="580.178.04", env=env, **kwargs)
+                return res, log, sorted(p.name for p in (sandbox / "etc/apt/sources.list.d").iterdir())
+
+            sandbox, tooldir = self._apt_machine(tmp, "trixie")
+            default = sandbox / "usr/share/apt/default-sequoia.config"
+            default.parent.mkdir(parents=True)
+            default.write_text(self.SQV_DEFAULT, encoding="utf-8")
+            policy = sandbox / "etc/apt/keystone-sequoia-policy.conf"
+
+            # A run that apt stops half way leaves the list on. The dry run leaves it there; the next run has to get
+            # past its first `apt-get update`, which is the one with apt's own policy.
+            res, log, lists = run(sandbox, tooldir, env={"USERSPACE_RC": "100"})
+            self.assertEqual((res.returncode, lists), (1, on), f"{res.stderr}{log}")
+            self.assertTrue(log[-1].startswith("DIE apt could not install the NVIDIA 580 userspace"), log)
+            res, log, lists = run(sandbox, tooldir, dry=True)
+            self.assertEqual((res.returncode, log, lists), (0, ["RETURNED policy=[]"], on), res.stderr)
+            self.assertIn(self.SHA1_LINE, res.stdout)
+            for attempt in ("the next run", "a re-run of the finished install"):
+                with self.subTest(attempt=attempt):
+                    res, log, lists = run(sandbox, tooldir)
+                    self.assertEqual((res.returncode, log[-1]), (0, "RETURNED policy=[]"), f"{res.stderr}{log}")
+                    self.assertNotIn("REFUSED", log)
+                    # Off afterwards: with the list on, every `apt update` of the operator would refuse the signature.
+                    self.assertEqual((lists, policy.exists()), (off, False))
+                    if attempt == "the next run":  # apt reads the policy as its own user, _apt
+                        self.assertIn(f"chmod 0644 {policy}", log)
+            # The exception is that one line; the rest of apt's own policy stays.
+            self.assertEqual(
+                (sandbox / "policy-seen").read_text(encoding="utf-8"),
+                self.SQV_DEFAULT.replace("2026-02-01    # Extend the expiry for legacy repositories", "2030-02-01"),
+            )
+            self.assertEqual(default.read_text(encoding="utf-8"), self.SQV_DEFAULT)
+
+            # Debian 12 has no such policy: the repository stays on, and nothing is written.
+            sandbox, tooldir = self._apt_machine(tmp, "bookworm")
+            res, log, lists = run(sandbox, tooldir, dry=True)
+            self.assertEqual((res.returncode, self.SHA1_LINE in res.stdout, lists), (0, False, []), res.stderr)
+            for _ in range(2):
+                res, log, lists = run(sandbox, tooldir)
+                self.assertEqual((res.returncode, log[-1], lists), (0, "RETURNED policy=[]", on), f"{res.stderr}{log}")
+                self.assertFalse((sandbox / "etc/apt/keystone-sequoia-policy.conf").exists())
+        self.assertIn("cuda-debian12-*.list.disabled`", (INSTALLER_ROOT / "README.md").read_text(encoding="utf-8"))
 
 
 class SecureBootTests(unittest.TestCase):
@@ -1042,7 +1183,7 @@ class DriverPhaseTests(unittest.TestCase):
         stage = sandbox / "usr/src/nvdriver-0.4.0"
         stage.mkdir(parents=True)
         (stage / "install.sh").write_text(
-            f'#!{BASH}\nprintf \'install.sh running=[%s] MODPROBE_ARGS=[%s]\\n\' "$(echo $(<"$SANDBOX/running"))" "$MODPROBE_ARGS" >> "$LOG"\n'
+            f'#!{BASH}\nprintf \'install.sh running=[%s] BUILD_BRIDGES=[%s] MODPROBE_ARGS=[%s]\\n\' "$(echo $(<"$SANDBOX/running"))" "$BUILD_BRIDGES" "$MODPROBE_ARGS" >> "$LOG"\n'
             'exit "${INSTALL_SH_RC:-0}"\n',
             encoding="utf-8",
         )
@@ -1145,7 +1286,7 @@ class DriverPhaseTests(unittest.TestCase):
             self.assertEqual(stops, sorted(stops))
             self.assertLess(stops[-1], vendor)
             # Nothing on the nvidia runtime is left when the vendor script starts, whatever it was called.
-            self.assertEqual(log[vendor], "install.sh running=[watchtower] MODPROBE_ARGS=[uvm_sysfs_compat=1 runtime_engines=1 pci_target=* ga10x_gsp_rm=auto]")
+            self.assertEqual(log[vendor], "install.sh running=[watchtower] BUILD_BRIDGES=[0] MODPROBE_ARGS=[uvm_sysfs_compat=1 runtime_engines=1 pci_target=* ga10x_gsp_rm=auto]")
             # What Phase 6 has to start again besides keystone.service, and that this was a running appliance.
             self.assertIn("STOPPED keystone-aiport-2 my-third-aiport|tty1=1|stack=1|was_running=1", log)
             self.assertTrue([ln for ln in log if ln.startswith("WARN Stopped to replace nvidia_rs:") and "docker start keystone-aiport-2 my-third-aiport" in ln], log)
@@ -1269,7 +1410,7 @@ class DriverPhaseTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, f"a failed stop of a unit that does not exist ended the installer: {log}")
             self.assertEqual([ln for ln in log if ln.startswith("systemctl stop ")], self.STOPS[:2])
             self.assertFalse([ln for ln in log if ln.startswith("docker ")], log)
-            self.assertIn("install.sh running=[] MODPROBE_ARGS=[uvm_sysfs_compat=1 runtime_engines=1 pci_target=* ga10x_gsp_rm=auto]", log)
+            self.assertIn("install.sh running=[] BUILD_BRIDGES=[0] MODPROBE_ARGS=[uvm_sysfs_compat=1 runtime_engines=1 pci_target=* ga10x_gsp_rm=auto]", log)
             self.assertIn("STOPPED |tty1=0|stack=0|was_running=0", log)
             self.assertEqual(self._started(log), [])
 
@@ -1493,11 +1634,12 @@ class HandOverTests(unittest.TestCase):
         config_ctl() { printf 'config-ctl %s\\n' "$*" >> "$LOG"; return "${CONFIG_CTL_RC:-0}"; }
         systemctl() {
           printf 'systemctl %s\\n' "$*" >> "$LOG"
-          local a u verb="" now=0 noblock=0 units=" " starts=0 stops=0
+          local a u verb="" now=0 noblock=0 force=0 units=" " starts=0 stops=0
           for a in "$@"; do
             case "$a" in
               --now) now=1 ;;
               --no-block) noblock=1 ;;
+              --force) force=1 ;;
               -*) ;;
               *) if [ -z "$verb" ]; then verb="$a"; else units="${units}${a} "; fi ;;
             esac
@@ -1519,7 +1661,8 @@ class HandOverTests(unittest.TestCase):
           # A job that is not waited for cannot report a failure
           [ "$noblock" = "0" ] || return 0
           for u in $units; do
-            if [[ " ${FAIL:-} " == *" ${verb}:${u} "* ]]; then
+            # FAIL="VERB:UNIT ..." fails always, "VERB-unforced:UNIT" only without --force
+            if [[ " ${FAIL:-} " == *" ${verb}:${u} "* || ( $force = 0 && " ${FAIL:-} " == *" ${verb}-unforced:${u} "* ) ]]; then
               case "$verb" in start|restart|try-restart) NOW_ACTIVE="${NOW_ACTIVE// $u / }" ;; esac
               return 1
             fi
@@ -1898,6 +2041,12 @@ class HandOverTests(unittest.TestCase):
             unit = (sandbox / "etc/systemd/system/keystone-tty1.service").read_text(encoding="utf-8")
             self.assertIn(f"Environment=KEYSTONE_DIR={sandbox}/srv/keystone\n", unit)
             self.assertNotIn("/opt/keystone", unit)
+
+            # Where systemd's preset has linked the target to reboot.target, only --force masks it.
+            res, log, _ = self._run_phase6(tmp, FAIL="mask-unforced:ctrl-alt-del.target")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("systemctl mask --force ctrl-alt-del.target", self._calls(log))
+            self.assertFalse([ln for ln in log if ln.startswith("WARN ")], log)
 
             # A target that cannot be masked is reported and does not leave the appliance without its units.
             res, log, _ = self._run_phase6(tmp, FAIL="mask:ctrl-alt-del.target")
@@ -2846,6 +2995,8 @@ class DriverSourceTreeTests(unittest.TestCase):
               return "${MAKE_RC:-0}"
             }
             rm() {
+              # RM_STUCK: the leftover of an earlier run is a folder that nothing removes
+              if [ -n "${RM_STUCK:-}" ] && [ "${@: -1}" = "$SANDBOX/usr/src/.nvdriver-0.4.0.kept.gone" ]; then return 1; fi
               # RM_CUT: the first removal of a folder that holds the old tree is cut short, by a failure ("fail") or
               # by a signal to the installer (its name)
               if [ -n "${RM_CUT:-}" ] && [ ! -e "$SANDBOX/cut" ] && [ -f "${@: -1}/OLD_TREE" ]; then
@@ -3009,11 +3160,22 @@ class DriverSourceTreeTests(unittest.TestCase):
             # A leftover of an earlier run is removed first: the tree set aside beside it is renamed and goes too.
             res, log, stage, kept = self._run_stage(tmp, kept_before=True, gone_before=True, reinstall=0)
             self.assertEqual((res.returncode, stage, kept, self._gone()), (0, self.NEW, None, None), res.stderr + "\n".join(log))
-            # A leftover that cannot be removed: the installer goes on, and a tree it cannot rename stays whole.
-            for left, kept_then in ((False, None), (True, self.OLD)):
+            # A leftover that cannot be removed: the installer goes on, and a tree it cannot rename is removed under
+            # its own name, as before: whole, it is what the next --reinstall-nvdriver would put back.
+            for left, kept_then in ((False, None), (True, None)):
                 with self.subTest(left=left):
                     res, log, stage, kept = self._run_stage(tmp, old=False, kept_before=left, gone_before=True, reinstall=0, RM_CUT="fail")
                     self.assertEqual((res.returncode, stage, kept, log[-1:]), (0, self.NEW, kept_then, ["DONE kept=[]"]), res.stderr + "\n".join(log))
+            # Nothing is moved into a leftover that stays, and the removal under its own name may fail as well: only
+            # then does a part stay under the name of the tree to keep, and only then does the run say so.
+            by_hand = (", left by an earlier run, could not be removed. Remove it by hand: the next --reinstall-nvdriver "
+                       "would take it for the source tree of the loaded driver")
+            res, log, stage, kept = self._run_stage(tmp, old=False, kept_before=True, gone_before=True, reinstall=0, RM_STUCK="1")
+            self.assertEqual((res.returncode, stage, kept, self._gone(), log[-1:]), (0, self.NEW, None, ["OLD_TREE"], ["DONE kept=[]"]), res.stderr + "\n".join(log))
+            self.assertEqual([line for line in log if line.startswith("WARN ")], [])
+            res, log, stage, kept = self._run_stage(tmp, old=False, kept_before=True, gone_before=True, reinstall=0, RM_STUCK="1", RM_CUT="fail")
+            self.assertEqual((res.returncode, stage, kept, self._gone(), log[-1:]), (0, self.NEW, ["OLD_TREE"], ["OLD_TREE"], ["DONE kept=[]"]), res.stderr + "\n".join(log))
+            self.assertEqual([line for line in log if line.startswith("WARN ")], [f"WARN {str(self.gone)[: -len('.gone')]}{by_hand}"])
             # Only behind the install: an install that fails keeps what was set aside for the next run to decide on.
             res, log, stage, kept = self._run_stage(tmp, kept_before=True, reinstall=0, INSTALL_SH_RC="1")
             self.assertNotEqual(res.returncode, 0)
@@ -3112,10 +3274,115 @@ class DriverSourceTreeTests(unittest.TestCase):
 
 
 class RustToolsForDkmsTests(unittest.TestCase):
-    """A kernel update rebuilds nvidia_rs through DKMS from a job without HOME (unattended-upgrades): the driver's
-    Makefile finds cargo, rustc and rustup only on PATH or under $HOME/.cargo/bin."""
+    """A kernel update rebuilds nvidia_rs through DKMS from a job without HOME (unattended-upgrades), and apt gives that
+    job a PATH without /usr/local/bin: the driver's Makefile finds cargo, rustc and rustup only on PATH or under
+    $HOME/.cargo/bin."""
 
     TOOLS = ("cargo", "rustc", "rustup")
+    LINKS, ENV = "link_rust_tools_for_dkms", "configure_dkms_rust_env"
+
+    def _run_env(
+        self, tmp: Path, *, dry: bool = False, have: tuple[str, ...] = TOOLS, conf: str = "", before=None, family: str = "debian",
+        elsewhere: bool = False,
+    ):
+        """configure_dkms_rust_env() with stand-in tools; `conf` is what /etc/dkms/framework.conf holds before.
+        `elsewhere`: the toolchain is where CARGO_HOME and RUSTUP_HOME say, not in root's home."""
+        sandbox = Path(tempfile.mkdtemp(prefix="env-", dir=tmp))
+        home = "opt/cargo" if elsewhere else "root/.cargo"
+        env = {"SANDBOX": str(sandbox), **({"CARGO_HOME": f"{sandbox}/{home}", "RUSTUP_HOME": f"{sandbox}/opt/rustup"} if elsewhere else {})}
+        for folder in (f"{home}/bin", "usr/bin", "etc/dkms"):
+            (sandbox / folder).mkdir(parents=True)
+        for tool in have:
+            path = sandbox / home / "bin" / tool
+            path.write_text(f'#!{BASH}\n[ "$*" != "which rustc" ] || echo "{sandbox}/toolchain/rustc"\n', encoding="utf-8")
+            path.chmod(0o755)
+        (sandbox / "etc/dkms/framework.conf").write_text(conf, encoding="utf-8")
+        if before:
+            before(sandbox / "usr/bin")
+        fn = extract_function(self.ENV)
+        for old in ("/root/.cargo", "/root/.rustup", "/etc/dkms", 'dest="/usr/bin/'):
+            self.assertIn(old, fn)
+            fn = fn.replace(old, old.replace("/", "$SANDBOX/", 1))
+        # Fail closed: outside the texts of the hook and of the dry run, a slash belongs to a path in the sandbox.
+        code = re.sub(r"<<EOF\n.*?^EOF\n|printf '  \[DRY-RUN\].*?\n", "\n", fn, flags=re.M | re.S)
+        self.assertNotIn("/", re.sub(r"(?:\$SANDBOX|\$\{cargo_home\})/[\w./${}*-]*|/dev/null\b", "", code))
+        body = f"DRY_RUN={1 if dry else 0}\nDISTRO_FAMILY={family}\n{fn}{self.ENV}\n{self.ENV}\n"  # twice: a re-run changes nothing
+        res, _log = run_fragment(tmp, body, env=env, tools=("ln", "install", "cat", "chmod", "grep"))
+        self.assertEqual((res.returncode, res.stderr), (0, ""))
+        return sandbox, sorted(str(p.relative_to(sandbox)) for p in (*(sandbox / "etc").rglob("*"), *(sandbox / "usr/bin").iterdir()) if not p.is_dir())
+
+    @unittest.skipUnless(shutil.which("make"), "make is not installed")
+    def test_f5_the_drivers_makefile_finds_rustc_on_the_path_apt_gives(self) -> None:
+        # The line of the driver's utils.mk that looks for the compiler, without its cd into the source tree.
+        makefile = (
+            'RUSTC ?= $(or $(shell PATH="$(HOME)/.cargo/bin:$$PATH" rustup which rustc 2>/dev/null),'
+            "$(wildcard $(HOME)/.cargo/bin/rustc),$(shell command -v rustc))\n"
+            "modules:\n\t@echo 'rustc=[$(RUSTC)]'\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            for have, found in ((self.TOOLS, "toolchain/rustc"), ((), None)):
+                sandbox, _files = self._run_env(tmp, have=have)
+                (sandbox / "Makefile").write_text(makefile, encoding="utf-8")
+                # No HOME, and /usr/bin the only folder a Rust tool could be in.
+                job = {"PATH": f"{sandbox}/usr/bin:{make_tool_dir(tmp, tools=('make', 'echo'))}"}
+                res = subprocess.run(["make", "modules"], cwd=sandbox, env=job, capture_output=True, text=True)
+                self.assertEqual((res.returncode, res.stdout), (0, f"rustc=[{sandbox / found if found else ''}]\n"), res.stderr)
+
+    def test_f5_the_dkms_hook_leads_to_the_toolchain(self) -> None:
+        env_file, hook = "etc/dkms/keystone-nvdriver-build.env", "etc/dkms/framework.conf.d/keystone-nvdriver-env.conf"
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            sandbox, files = self._run_env(tmp)
+            self.assertEqual(files, sorted(["etc/dkms/framework.conf", hook, env_file, *(f"usr/bin/{tool}" for tool in self.TOOLS)]))
+            # In single quotes in the installer, so this harness's $SANDBOX stays unexpanded.
+            self.assertEqual((sandbox / hook).read_text(encoding="utf-8"), f'build_environment="$SANDBOX/{env_file}"\n')
+            self.assertEqual([oct((sandbox / f).stat().st_mode & 0o777) for f in (hook, env_file)], ["0o644", "0o644"])
+            # On Arch /usr/bin is left to pacman, which refuses a package over a file that no package owns.
+            self.assertEqual(self._run_env(tmp, family="arch")[1], sorted(["etc/dkms/framework.conf", hook, env_file]))
+            self.assertEqual(self._run_env(tmp, family="ubuntu")[1], files, "the DKMS of Ubuntu 24.04 knows no hook")
+
+            def seen_by_dkms(box: Path) -> list[str]:
+                # DKMS takes over what the file exports and nothing else, so a child of the shell that read it is asked.
+                ask = "\"$BASH\" --norc -c 'printf \"%s\\n\" \"$CARGO_HOME\" \"$RUSTUP_HOME\" \"$PATH\"' >> \"$LOG\"\n"
+                return run_fragment(tmp, f". '{box / env_file}'\n{ask}", env={"PATH": "/usr/sbin:/usr/bin"})[1]
+
+            home = f"{sandbox}/root/.cargo"
+            self.assertEqual(seen_by_dkms(sandbox), [home, f"{sandbox}/root/.rustup", f"{home}/bin:/usr/local/bin:/usr/sbin:/usr/bin"])
+            self.assertEqual((sandbox / env_file).read_text(encoding="utf-8").count("export CARGO_HOME="), 1, "the second run added to it")
+            # The toolchain is where CARGO_HOME and RUSTUP_HOME say, when that is another place.
+            sandbox, _files = self._run_env(tmp, elsewhere=True)
+            self.assertEqual(os.readlink(sandbox / "usr/bin/rustup"), f"{sandbox}/opt/cargo/bin/rustup")
+            home = f"{sandbox}/opt/cargo"
+            self.assertEqual(seen_by_dkms(sandbox), [home, f"{sandbox}/opt/rustup", f"{home}/bin:/usr/local/bin:/usr/sbin:/usr/bin"])
+
+            def before(usr_bin: Path) -> None:
+                (usr_bin / "cargo").write_text("the distribution's\n", encoding="utf-8")
+                (usr_bin / "rustc").symlink_to("gone/rustc")
+
+            # What is somebody else's stays: a program of that name, and an operator's hook (DKMS knows one).
+            sandbox, files = self._run_env(tmp, before=before, conf='build_environment="/etc/dkms/site.env"\n')
+            self.assertNotIn(hook, files)
+            self.assertEqual((sandbox / "usr/bin/cargo").read_text(encoding="utf-8"), "the distribution's\n")
+            self.assertEqual(os.readlink(sandbox / "usr/bin/rustc"), f"{sandbox}/root/.cargo/bin/rustc", "a link that led nowhere")
+
+            def site_file(usr_bin: Path) -> None:
+                folder = usr_bin.parents[1] / "etc/dkms/framework.conf.d"
+                folder.mkdir()
+                (folder / "10-site.conf").write_text('build_environment="/etc/dkms/site.env"\n', encoding="utf-8")
+
+            self.assertNotIn(hook, self._run_env(tmp, before=site_file)[1], "the operator's, in a file of its own")
+            self.assertIn(hook, self._run_env(tmp, conf='# build_environment="/etc/dkms/site.env"\n')[1], "a line that is commented out is none")
+            self.assertNotIn("usr/bin/rustup", self._run_env(tmp, have=("cargo", "rustc"))[1], "no link to a tool that is not there")
+            for nothing in ({"dry": True}, {"have": ()}, {"have": ("cargo", "rustup")}):
+                with self.subTest(nothing=nothing):
+                    self.assertEqual(self._run_env(tmp, **nothing)[1], ["etc/dkms/framework.conf"])
+        # Where the installer does it: when it keeps the loaded driver, and when it builds one, behind the rustup install.
+        text = script_text()
+        self.assertEqual(text.count(f"  {self.ENV}\n"), 2)
+        self.assertIn(f"  SKIP_NVDRIVER=1\n  {self.ENV}\nfi\n", text)
+        build = text.index(f"  {self.ENV}\n  {self.LINKS}\n\n  NV_STAGE_DIR=")
+        self.assertLess(text.index("curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs"), build)
 
     def _run_links(
         self, tmp: Path, *, have: tuple[str, ...] = TOOLS, dry: bool = False, default_home: bool = False, before=None,
@@ -3202,12 +3469,19 @@ class RustToolsForDkmsTests(unittest.TestCase):
             # Where the installer does it: when it builds the driver, and when it keeps the loaded one (the units
             # that were installed before this was known get the links at their next run). Not with --skip-nvdriver.
             line = "[DRY-RUN] Link cargo, rustc and rustup from /root/.cargo/bin into /usr/local/bin for the DKMS rebuilds"
+            more = (
+                "[DRY-RUN] Link cargo, rustc and rustup from /root/.cargo/bin into /usr/bin, where no program of that name is: ",
+                "[DRY-RUN] With rustc in /root/.cargo/bin, write /etc/dkms/keystone-nvdriver-build.env and set it as build_environment= of DKMS",
+            )
             loaded, fresh = driver_state_args(tmp)
             for args, said in ((fresh, True), ((*fresh, "--reinstall-nvdriver"), True), (loaded, True), ((*loaded, "--reinstall-nvdriver"), True), (("--skip-nvdriver",), False)):
                 with self.subTest(args=" ".join(a for a in args if not a.startswith(td))):
                     res, out, err, _ = run_dry(tmp, "debian", *args)
                     self.assertEqual(res.returncode, 0, err)
-                    self.assertEqual(out.count(line), 1 if said else 0, out)
+                    self.assertEqual([out.count(text) for text in (line, *more)], [1 if said else 0] * 3, out)
+            for distro, counts in (("ubuntu", [1, 1, 1]), ("arch", [1, 0, 1])):
+                res, out, err, _ = run_dry(tmp, distro, *fresh)
+                self.assertEqual([out.count(text) for text in (line, *more)], counts, out + err)
         text = script_text()
         build = text.index("  link_rust_tools_for_dkms\n\n  NV_STAGE_DIR=")
         self.assertLess(text.index("curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs"), build, "after rustup is installed")
@@ -3355,7 +3629,7 @@ class ArchUserspaceTests(unittest.TestCase):
         self.assertIn("sudo keystone-config-ctl net-status", readme)
         self.assertNotIn("* `keystone-config-ctl net-status`", readme)
         self.assertIn("/etc/dkms/framework.conf.d/keystone-nvdriver.conf", readme)
-        self.assertIn("links `cargo`, `rustc` and `rustup` into `/usr/local/bin`", readme)
+        self.assertIn("links `cargo`, `rustc` and `rustup` into `/usr/local/bin` and `/usr/bin` (on Arch only the former)", readme)
         self.assertIn("on Debian also the headers metapackage", readme)
 
 

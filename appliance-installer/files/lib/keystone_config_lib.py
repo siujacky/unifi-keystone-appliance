@@ -1906,10 +1906,20 @@ def network_status_line(paths: AppliancePaths) -> str:
 FIREWALL_RECORD_NAME = "firewall-synced.json"  # beside appliance.json: whose rules the last complete ufw sync left
 
 
+def _ufw_source(src: str) -> str:
+    """A source as ufw gets it, the prefix in plain decimal: iptables reads /024 as octal (a /20) and refuses /08."""
+    addr, slash, prefix = src.partition("/")
+    if slash and len(prefix) <= 3 and prefix.isascii() and prefix.isdigit() and int(prefix):
+        return f"{addr}/{int(prefix)}"
+    # Zero stays as typed. No setting holds it (validation refuses a /0), and a /000 written into the record by
+    # hand would, as /0, delete a rule the operator made for every source.
+    return src
+
+
 def _source_rules(s: ApplianceSettings) -> list[list[str]]:
     """The rules that name the Protect console, the trusted peers and the console's network."""
     rules: list[list[str]] = []
-    for src in [s.controller_ip.strip()] + [p.strip() for p in s.trusted_peers.split(",") if p.strip()]:
+    for src in [s.controller_ip.strip()] + [_ufw_source(p.strip()) for p in s.trusted_peers.split(",") if p.strip()]:
         for port, comment in (
             ("8080", "Keystone AI Key adoption"),
             ("443", "Keystone AI Port adoption"),
@@ -2011,7 +2021,7 @@ def apply_firewall(paths: AppliancePaths, s: ApplianceSettings, *, dry_run: bool
         # beside it: the settings may change again before a sync succeeds, and those rules must not stay for ever.
         # An IPv6 peer whose allow failed is left out: what ufw refuses to allow (IPv6 while it has IPV6=no) it
         # refuses to delete as well, and every later sync would fail on that deletion.
-        peers = ", ".join(p.strip() for p in s.trusted_peers.split(",") if p.strip() in taken)
+        peers = ", ".join(p.strip() for p in s.trusted_peers.split(",") if _ufw_source(p.strip()) in taken)
         tried: dict[str, Any] = {"controller_ip": ip, "trusted_peers": peers}
         with contextlib.suppress(OSError, ValueError, TypeError, AttributeError):
             was = json.loads(record.read_text(encoding="utf-8")) if record.is_file() else dict(tried)

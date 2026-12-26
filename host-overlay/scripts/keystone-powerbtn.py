@@ -138,12 +138,17 @@ def play_pcspkr_tones(spkr_path: str | None, notes: list[tuple[int, float]]) -> 
 def unmute_analog_mixer() -> None:
     """Ensure onboard analog Line-Out / Headphone mixer is unmuted at comfortable volume."""
     for ctl, val in (("Master", "85%"), ("Headphone", "90%"), ("Front", "90%"), ("PCM", "100%")):
-        subprocess.run(
-            ["/usr/bin/amixer", "-q", "-c", "PCH", "sset", ctl, val, "unmute"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
+        try:
+            subprocess.run(
+                ["/usr/bin/amixer", "-q", "-c", "PCH", "sset", ctl, val, "unmute"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        except OSError:
+            # No alsa-utils on this machine, or no process can be started: the daemon and the shutdown go on
+            # without the mixer. Uncaught, this ended the daemon at every start while logind ignores the key.
+            return
 
 
 def discover_alsa_playback_targets() -> list[str]:

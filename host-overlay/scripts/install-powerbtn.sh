@@ -29,7 +29,8 @@ HandleRebootKeyLongPress=ignore
 CONF
 
 # Ctrl+Alt+Del would reboot without the kiosk's confirmation; 7 presses within 2 s would force a reboot
-systemctl mask ctrl-alt-del.target || echo '[WARN] ctrl-alt-del.target not masked; Ctrl+Alt+Del still reboots this machine' >&2
+# --force: systemd's own preset can have linked the target to reboot.target, and a plain mask refuses then
+systemctl mask --force ctrl-alt-del.target || echo '[WARN] ctrl-alt-del.target not masked; Ctrl+Alt+Del still reboots this machine' >&2
 install -d -m 0755 /etc/systemd/system.conf.d
 printf '[Manager]\nCtrlAltDelBurstAction=none\n' > /etc/systemd/system.conf.d/10-keystone-ctrl-alt-del.conf
 
