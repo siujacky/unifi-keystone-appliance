@@ -20,10 +20,12 @@ on `tty8` [1 / R : RELOAD ALL MODELS]:
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
 import socket
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -194,6 +196,58 @@ def maybe_auto_enable_vision_for_dual_gpu(ollama_gpu: dict[str, Any]) -> bool:
     return bool(m)
 
 
+def sync_inprocess_aiport_ip(cur_env: dict[str, str]) -> None:
+    if os.geteuid() != 0:
+        return
+    marker = STATE_DIR / ".aiport2-ip-alias"
+    old_cidr, old_iface = "", ""
+    if marker.is_file():
+        parts = marker.read_text(encoding="utf-8", errors="ignore").strip().split()
+        if len(parts) == 2:
+            old_cidr, old_iface = parts[0], parts[1]
+    on = cur_env.get("KEYSTONE_AIPORT2_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}
+    inproc = cur_env.get("KEYSTONE_AIPORT2_INPROC", "true").strip().lower() not in {"0", "false", "no", "off"}
+    ap2_ip = cur_env.get("KEYSTONE_AIPORT_IP", "").strip()
+    if not (on and inproc and ap2_ip):
+        if old_cidr and old_iface:
+            subprocess.run(["ip", "addr", "del", old_cidr, "dev", old_iface], check=False)
+            marker.unlink(missing_ok=True)
+        return
+    try:
+        ipaddress.IPv4Address(ap2_ip)
+    except ValueError:
+        return
+    iface = cur_env.get("KEYSTONE_AIPORT_PARENT_IFACE", "").strip()
+    if not iface:
+        r = subprocess.run(["ip", "-j", "-4", "route", "show", "default"], capture_output=True, text=True, check=False)
+        if r.returncode == 0 and r.stdout.strip():
+            routes = json.loads(r.stdout)
+            iface = str((routes[0] if routes else {}).get("dev") or "")
+    if not iface:
+        return
+    prefix = 24
+    sub_s = cur_env.get("KEYSTONE_AIPORT_SUBNET", "").strip()
+    if sub_s:
+        try:
+            prefix = ipaddress.IPv4Network(sub_s, strict=False).prefixlen
+        except ValueError:
+            prefix = 24
+    new_cidr = f"{ap2_ip}/{prefix}"
+    if old_cidr and old_iface and (old_cidr, old_iface) != (new_cidr, iface):
+        subprocess.run(["ip", "addr", "del", old_cidr, "dev", old_iface], check=False)
+    if subprocess.run(["ip", "addr", "replace", new_cidr, "dev", iface, "noprefixroute"], check=False).returncode == 0:
+        if STATE_DIR.is_dir():
+            marker.write_text(f"{new_cidr} {iface}\n", encoding="utf-8")
+        try:
+            with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0806)) as gs:
+                gs.bind((iface, 0x0806))
+                mac, ip_b = gs.getsockname()[4][:6], socket.inet_aton(ap2_ip)
+                for op, dst in ((1, b"\x00" * 6), (2, b"\xff" * 6)):
+                    gs.send(b"\xff" * 6 + mac + struct.pack("!H", 0x0806) + struct.pack("!HHBBH6s4s6s4s", 1, 0x0800, 6, 4, op, mac, ip_b, dst, ip_b))
+        except OSError:
+            pass
+
+
 def main() -> int:
     refresh_cdi()
     gpus = query_installed_gpus()
@@ -241,6 +295,7 @@ def main() -> int:
             env_Updates["KEYSTONE_DEVICE_ADVERTISE_IP"] = lan_ip
 
     update_env_vars(env_Updates)
+    sync_inprocess_aiport_ip({**cur_env, **env_Updates})
 
     warnings: list[str] = []
     for g in gpus:

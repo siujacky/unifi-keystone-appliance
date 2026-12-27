@@ -476,15 +476,45 @@ class ApplianceInstallerTestSuite(unittest.TestCase):
             s.aiport2_subnet = "198.51.100.0/24"
             self.assertTrue(any("not inside subnet" in e for e in cfg_lib.validate_settings(s, check_network=False)))
 
-            # Valid aiport2 settings roundtrip cleanly and drive docker-compose.aiport.yml up/down
+            # 1) Same-GPU default (auto mode) runs AI Port #2 in-process (KEYSTONE_AIPORT2_INPROC=true, 0 duplicate model VRAM)
             s.aiport2_subnet = "192.0.2.0/24"
             s.aiport2_gateway = "192.0.2.1"
             s.aiport2_parent_iface = "eth0"
             s.aiport2_hostname = "keystone-aiport-2"
+            s.gpu_pin_mode = "auto"
+            self.assertEqual(cfg_lib.validate_settings(s, check_network=False), [])
+            cfg_lib.save_all_settings(paths, s, check_network=False)
+            self.assertEqual(cfg_lib.read_env_map(paths.env_path).get("KEYSTONE_AIPORT2_INPROC"), "true")
+            calls.clear()
+            with mock.patch.object(tui, "run_privileged", fake_priv):
+                style, _msg = tui.execute_appliance_action(paths, "reload")
+            self.assertEqual(style, tui.BG_OK)
+            self.assertFalse(any("docker-compose.aiport.yml up" in " ".join(c) for c in calls), calls)
+
+            site_mod = load_module_from_path("keystone_sitecustomize_inproc_test", FILES_ROOT / "gpu_all/sitecustomize.py")
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "KEYSTONE_AIPORT2_ENABLED": "true",
+                    "KEYSTONE_AIPORT2_INPROC": "true",
+                    "KEYSTONE_AIPORT_IP": "192.0.2.61",
+                    "KEYSTONE_AIPORT_HOSTNAME": "keystone-aiport-2",
+                    "KEYSTONE_INPROC_AIPORTS": "192.0.2.62=keystone-aiport-3",
+                },
+                clear=False,
+            ):
+                self.assertEqual(
+                    site_mod._parse_inproc_aiport_specs(),
+                    [(2, "192.0.2.61", "keystone-aiport-2"), (3, "192.0.2.62", "keystone-aiport-3")],
+                )
+
+            # 2) Separate physical GPU pin (manual mode, aiport2_gpu_uuid != keystone_gpu_uuid) sets KEYSTONE_AIPORT2_INPROC=false
             s.gpu_pin_mode = "manual"
+            s.keystone_gpu_uuid = "GPU-00000000-0000-0000-0000-000000000001"
             s.aiport2_gpu_uuid = "GPU-00000000-0000-0000-0000-000000000002"
             self.assertEqual(cfg_lib.validate_settings(s, check_network=False), [])
             cfg_lib.save_all_settings(paths, s, check_network=False)
+            self.assertEqual(cfg_lib.read_env_map(paths.env_path).get("KEYSTONE_AIPORT2_INPROC"), "false")
 
             reloaded = cfg_lib.load_all_settings(paths)
             self.assertTrue(reloaded.aiport2_enabled)

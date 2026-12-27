@@ -78,9 +78,11 @@ def _read_simple_env(kdir: str) -> dict[str, str]:
     return out
 
 
-def is_aiport2_enabled(kdir: str) -> bool:
-    val = _read_simple_env(kdir).get("KEYSTONE_AIPORT2_ENABLED", "").strip().lower()
-    return val in {"1", "true", "yes", "on"}
+def is_external_aiport2_enabled(kdir: str) -> bool:
+    env = _read_simple_env(kdir)
+    on = env.get("KEYSTONE_AIPORT2_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}
+    inproc = env.get("KEYSTONE_AIPORT2_INPROC", "true").strip().lower() not in {"0", "false", "no", "off"}
+    return on and not inproc
 
 
 def read_extra_aiport_urls(kdir: str) -> list[str]:
@@ -93,7 +95,7 @@ def read_extra_aiport_urls(kdir: str) -> list[str]:
         url = tok if "://" in tok else f"http://{tok}:8088/api/status"
         if url not in urls:
             urls.append(url)
-    if env.get("KEYSTONE_AIPORT2_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}:
+    if is_external_aiport2_enabled(kdir):
         lip = env.get("KEYSTONE_AIPORT_LOCAL_IP", "").strip()
         if lip:
             url2 = f"http://{lip}:8088/api/status"
@@ -111,8 +113,9 @@ def merge_extra_aiports(
     merged = dict(ks)
     base_aip = dict(ks.get("aiport") or {})
     primary_on = bool(base_aip.get("enabled", True))
-    port_total = (1 if primary_on else 0) + len(extra_statuses)
-    port_conn = 1 if (primary_on and base_aip.get("connected")) else 0
+    base_total = int(base_aip.get("_portTotal") or (1 if primary_on else 0))
+    port_total = base_total + len(extra_statuses)
+    port_conn = int(base_aip.get("_portConnected") or (1 if (primary_on and base_aip.get("connected")) else 0))
 
     cams = [dict(c) for c in (base_aip.get("pairedCameras") or [])]
     pkg = dict(base_aip.get("packageDetection") or {})
@@ -123,7 +126,7 @@ def merge_extra_aiports(
     inf = {k: dict(v) for k, v in (ks.get("inference") or {}).items() if isinstance(v, dict)}
     smart_evts = int(base_aip.get("totalSmartEvents") or 0)
 
-    for idx, extra in enumerate(extra_statuses, start=2):
+    for idx, extra in enumerate(extra_statuses, start=base_total + 1):
         if not isinstance(extra, dict):
             continue
         eaip = extra.get("aiport") or {}
@@ -1232,7 +1235,7 @@ def execute_action(action_key: str) -> tuple[str, str]:
             timeout=180,
         )
         if res.returncode == 0:
-            if is_aiport2_enabled(KEYSTONE_DIR) and os.path.isfile(f"{KEYSTONE_DIR}/docker-compose.aiport.yml"):
+            if is_external_aiport2_enabled(KEYSTONE_DIR) and os.path.isfile(f"{KEYSTONE_DIR}/docker-compose.aiport.yml"):
                 ap2 = run_privileged_cmd(
                     [
                         "/usr/bin/docker",

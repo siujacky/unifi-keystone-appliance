@@ -83,12 +83,13 @@ UniFi Protect caps each AI Port device at **30 capacity points (`10 × 1080p` ca
 
 To add **+10 cameras per Virtual AI Port** across extra RTX 4060 cards:
 1. Keep **1 Primary `keystone` + `keystone-postgres` + `keystone-whisper`** on GPU #0 (`192.168.1.50`). That single AI Key serves *Find Anything*, Face/Plate indexing, and Speech-to-Text for the entire NVR.
-2. For each additional 10-camera block, create an isolated state folder and launch a lightweight **AI-Port-only** container (`KEYSTONE_DEVICE_ENABLED: "false"`) on its own LAN IP (e.g., `192.168.1.51`, `.52`, `.53`) using `docker-compose.aiport.yml` (or enable **`2nd Virtual AI Port (+10 Cams, macvlan)`** directly in `tty1` → **Tab 1 (`Protect`)**):
-   ```bash
-   sudo install -d -m 0700 -o 10001 -g 10001 /opt/keystone/state-aiport-2
-   ```
-3. `docker-compose.aiport.yml` attaches both a `macvlan` LAN interface (`KEYSTONE_AIPORT_IP`, e.g. `192.168.1.51` for UniFi Protect `:443` adoption & `:10001/udp` discovery) and a private host-only `/29` bridge (`172.30.254.2:8088`) so `tty1` and `tty8` automatically aggregate all `2/2` AI Port statuses, `[P2]` paired cameras, and CUDA inference totals onto one unified NOC dashboard (`~558 MiB` extra VRAM per AI-Port-only container, sharing `./state/models:ro` and `./gpu_all/sitecustomize.py:ro`).
-4. Each extra RTX 4060 easily runs **2 to 3 Virtual AI Port containers (`20 – 30 × 1080p` cameras per card)** at ~35–45W.
+2. **Same GPU (`0 MiB` Duplicate Model VRAM — Recommended up to 20–30 Cameras per Card):**
+   Enable **`2nd Virtual AI Port (+10 Cams, Shared VRAM)`** in `tty1` → **Tab 1 (`Protect`)** (or set `KEYSTONE_AIPORT2_ENABLED=true` and `KEYSTONE_AIPORT_IP=192.168.1.51` in `.env`, plus optional `KEYSTONE_INPROC_AIPORTS=192.168.1.52=keystone-aiport-3` for 3rd+ ports).
+   * `gpu-autoconfig.py` automatically attaches the secondary LAN IPv4 alias (`noprefixroute` + Gratuitous ARP) on your NIC, and `sitecustomize.py` runs `AiPortService` #2..#N **inside the single `keystone` Python process** (`1x-keystone`), sharing the **exact same in-VRAM ONNX sessions** (`0 MiB` extra model VRAM — only `~94 MiB` per active NVDEC camera stream!).
+   * `tty1` and `tty8` automatically display **`AI-Port[2/2 OK]`**, `[P2]` paired cameras, and unified CUDA inference totals.
+3. **Multi-Card Scale-Out (Pinning AI Port #2+ to a 2nd/3rd Physical RTX 4060 Card):**
+   When you add an extra physical RTX 4060 and pin `2nd AI Port Pipelines GPU UUID` to that separate card in `tty1` → **Tab 3 (`GPUs`)**, the appliance automatically sets `KEYSTONE_AIPORT2_INPROC=false` and runs `docker-compose.aiport.yml` on the second GPU card (sharing `./state/models:ro` on disk).
+4. Each 8 GB RTX 4060 easily runs **20 – 25+ × 1080p cameras** sharing 1 set of VRAM models at ~35–45W.
 
 ---
 

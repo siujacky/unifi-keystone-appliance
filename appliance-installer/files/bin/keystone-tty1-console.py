@@ -115,7 +115,9 @@ def read_extra_aiport_urls(kdir: Path) -> list[str]:
         url = tok if "://" in tok else f"http://{tok}:8088/api/status"
         if url not in urls:
             urls.append(url)
-    if env.get("KEYSTONE_AIPORT2_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}:
+    ap2_on = env.get("KEYSTONE_AIPORT2_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}
+    ap2_inproc = env.get("KEYSTONE_AIPORT2_INPROC", "true").strip().lower() not in {"0", "false", "no", "off"}
+    if ap2_on and not ap2_inproc:
         lip = env.get("KEYSTONE_AIPORT_LOCAL_IP", "").strip() or "172.30.254.2"
         url2 = f"http://{lip}:8088/api/status"
         if url2 not in urls:
@@ -132,8 +134,9 @@ def merge_extra_aiports(
     merged = dict(ks)
     base_aip = dict(ks.get("aiport") or {})
     primary_on = bool(base_aip.get("enabled", True))
-    port_total = (1 if primary_on else 0) + len(extra_statuses)
-    port_conn = 1 if (primary_on and base_aip.get("connected")) else 0
+    base_total = int(base_aip.get("_portTotal") or (1 if primary_on else 0))
+    port_total = base_total + len(extra_statuses)
+    port_conn = int(base_aip.get("_portConnected") or (1 if (primary_on and base_aip.get("connected")) else 0))
 
     cams = [dict(c) for c in (base_aip.get("pairedCameras") or [])]
     pkg = dict(base_aip.get("packageDetection") or {})
@@ -144,7 +147,7 @@ def merge_extra_aiports(
     inf = {k: dict(v) for k, v in (ks.get("inference") or {}).items() if isinstance(v, dict)}
     smart_evts = int(base_aip.get("totalSmartEvents") or 0)
 
-    for idx, extra in enumerate(extra_statuses, start=2):
+    for idx, extra in enumerate(extra_statuses, start=base_total + 1):
         if not isinstance(extra, dict):
             continue
         eaip = extra.get("aiport") or {}
@@ -1458,7 +1461,7 @@ class ConfigTuiController:
                 MenuField("aiport_restream_tls", "AI Port RTSPS TLS Restream (:7441)", "bool", help_text="Off = plain RTSP :7447 (lowest CPU), On = RTSPS :7441"),
                 MenuField("trusted_peers", "Extra Trusted Protect CIDRs/IPs", "text", help_text="Comma-separated NAT/routed VLAN source IPs (optional)"),
                 MenuField("controller_api_key", "Protect Integration API Key", "secret", help_text="Optional local Protect API key to pull friendly camera names"),
-                MenuField("aiport2_enabled", "2nd Virtual AI Port (+10 Cams, macvlan)", "bool", help_text="Runs 2nd UP AI PORT X container on its own dedicated LAN IPv4"),
+                MenuField("aiport2_enabled", "2nd Virtual AI Port (+10 Cams, Shared VRAM)", "bool", help_text="Shares loaded GPU models in-process (0 MiB extra model VRAM) on its own LAN IPv4"),
                 MenuField("aiport2_ip", "2nd AI Port Dedicated LAN IPv4", "text", help_text="Unused LAN IPv4 on same subnet (required when 2nd AI Port is ON)"),
                 MenuField("aiport2_hostname", "2nd AI Port Hostname", "text", help_text="Shown in UniFi Protect Devices list (default: keystone-aiport-2)"),
                 MenuField("aiport2_parent_iface", "2nd AI Port Parent NIC (blank=auto)", "text", help_text="Blank = primary LAN NIC (e.g. enp3s0 / eth0) for macvlan"),
@@ -1722,8 +1725,9 @@ def execute_appliance_action(paths: AppliancePaths, action_key: str) -> tuple[st
         if res.returncode == 0:
             cur_env = stored_env(paths) or {}
             ap2_flag = cur_env.get("KEYSTONE_AIPORT2_ENABLED", "").strip().lower()
+            ap2_inproc = cur_env.get("KEYSTONE_AIPORT2_INPROC", "true").strip().lower() not in {"0", "false", "no", "off"}
             if (paths.keystone_dir / "docker-compose.aiport.yml").is_file():
-                if ap2_flag in {"1", "true", "yes", "on"}:
+                if ap2_flag in {"1", "true", "yes", "on"} and not ap2_inproc:
                     run_privileged(
                         ["/usr/bin/install", "-d", "-m", "0700", "-o", "10001", "-g", "10001", f"{kdir}/state-aiport-2"],
                         timeout=15,
@@ -1731,7 +1735,9 @@ def execute_appliance_action(paths: AppliancePaths, action_key: str) -> tuple[st
                     ap2 = run_privileged([*aiport_compose_argv(kdir), "up", "-d", "--force-recreate"], timeout=180)
                     if ap2.returncode != 0:
                         return (BG_DANGER, f"2ND AI PORT ERROR: {last_line(ap2, 'aiport-2 failed')}")
-                elif ap2_flag in {"0", "false", "no", "off"}:
+                elif ap2_flag in {"0", "false", "no", "off"} or (
+                    ap2_flag in {"1", "true", "yes", "on"} and ap2_inproc and (paths.keystone_dir / "state-aiport-2").is_dir()
+                ):
                     run_privileged([*aiport_compose_argv(kdir), "down"], timeout=60)
             wbin = Path("/usr/local/bin/keystone-vram-warmup")
             if wbin.is_file():

@@ -15,10 +15,12 @@ Supports any 1-GPU, 2-GPU, or N-GPU NVIDIA machine (both nvdriver/nvidia_rs and 
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import os
 import re
 import socket
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -245,6 +247,58 @@ def choose_gpu_assignment(gpus: list[dict[str, Any]]) -> tuple[str, dict[str, An
     return "single-gpu-shared", gpus[0], gpus[0]
 
 
+def sync_inprocess_aiport_ip(cur_env: dict[str, str], state_dir: Path, *, dry_run: bool = False) -> None:
+    if dry_run or os.geteuid() != 0:
+        return
+    marker = state_dir / ".aiport2-ip-alias"
+    old_cidr, old_iface = "", ""
+    if marker.is_file():
+        parts = marker.read_text(encoding="utf-8", errors="ignore").strip().split()
+        if len(parts) == 2:
+            old_cidr, old_iface = parts[0], parts[1]
+    on = cur_env.get("KEYSTONE_AIPORT2_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}
+    inproc = cur_env.get("KEYSTONE_AIPORT2_INPROC", "true").strip().lower() not in {"0", "false", "no", "off"}
+    ap2_ip = cur_env.get("KEYSTONE_AIPORT_IP", "").strip()
+    if not (on and inproc and ap2_ip):
+        if old_cidr and old_iface:
+            subprocess.run(["ip", "addr", "del", old_cidr, "dev", old_iface], check=False)
+            marker.unlink(missing_ok=True)
+        return
+    try:
+        ipaddress.IPv4Address(ap2_ip)
+    except ValueError:
+        return
+    iface = cur_env.get("KEYSTONE_AIPORT_PARENT_IFACE", "").strip()
+    if not iface:
+        r = subprocess.run(["ip", "-j", "-4", "route", "show", "default"], capture_output=True, text=True, check=False)
+        if r.returncode == 0 and r.stdout.strip():
+            routes = json.loads(r.stdout)
+            iface = str((routes[0] if routes else {}).get("dev") or "")
+    if not iface:
+        return
+    prefix = 24
+    sub_s = cur_env.get("KEYSTONE_AIPORT_SUBNET", "").strip()
+    if sub_s:
+        try:
+            prefix = ipaddress.IPv4Network(sub_s, strict=False).prefixlen
+        except ValueError:
+            prefix = 24
+    new_cidr = f"{ap2_ip}/{prefix}"
+    if old_cidr and old_iface and (old_cidr, old_iface) != (new_cidr, iface):
+        subprocess.run(["ip", "addr", "del", old_cidr, "dev", old_iface], check=False)
+    if subprocess.run(["ip", "addr", "replace", new_cidr, "dev", iface, "noprefixroute"], check=False).returncode == 0:
+        if state_dir.is_dir():
+            marker.write_text(f"{new_cidr} {iface}\n", encoding="utf-8")
+        try:
+            with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0806)) as gs:
+                gs.bind((iface, 0x0806))
+                mac, ip_b = gs.getsockname()[4][:6], socket.inet_aton(ap2_ip)
+                for op, dst in ((1, b"\x00" * 6), (2, b"\xff" * 6)):
+                    gs.send(b"\xff" * 6 + mac + struct.pack("!H", 0x0806) + struct.pack("!HHBBH6s4s6s4s", 1, 0x0800, 6, 4, op, mac, ip_b, dst, ip_b))
+        except OSError:
+            pass
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Keystone Appliance GPU Topology & CDI Autoconfigurator")
     parser.add_argument("--keystone-dir", default="", help="Override /opt/keystone path")
@@ -296,6 +350,7 @@ def main() -> int:
                     wh_compute = wh_pin
                 if cur_env.get("WHISPER_COMPUTE_TYPE") != wh_compute:
                     update_env_vars(env_path, {"WHISPER_COMPUTE_TYPE": wh_compute})
+            sync_inprocess_aiport_ip(cur_env, state_dir, dry_run=args.dry_run)
             print(f"gpu-autoconfig: mode=manual-pinned | Keystone -> {ks_u} | Ollama -> {ol_u} | Whisper -> {wh_u}")
             return 0
 
@@ -345,6 +400,7 @@ def main() -> int:
         return 0
 
     update_env_vars(env_path, env_updates)
+    sync_inprocess_aiport_ip({**cur_env, **env_updates}, state_dir, dry_run=args.dry_run)
     if state_dir.is_dir():
         try:
             topo_json.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")

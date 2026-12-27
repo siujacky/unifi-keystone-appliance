@@ -16,8 +16,12 @@ Capabilities unlocked when KEYSTONE_ACCEL_PROVIDER=cuda:
 from __future__ import annotations
 
 from collections.abc import Mapping
+import contextvars
+import copy
+import ipaddress
 import logging
 import os
+import shutil
 import subprocess
 import threading
 import time
@@ -287,8 +291,253 @@ def _register_flagship_models() -> None:
         LOG.warning("Flagship SCRFD-10G face model registration skipped: %s", exc)
 
 
+def _parse_inproc_aiport_specs() -> list[tuple[int, str, str]]:
+    """Return [(slot_idx, ipv4, hostname), ...] for extra in-process shared-VRAM AI Ports."""
+    if os.environ.get("KEYSTONE_AIPORT2_INPROC", "true").strip().lower() in {"0", "false", "no", "off"}:
+        return []
+    specs: list[tuple[int, str, str]] = []
+    seen_ips: set[str] = set()
+    if os.environ.get("KEYSTONE_AIPORT2_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}:
+        ip2 = os.environ.get("KEYSTONE_AIPORT_IP", "").strip()
+        host2 = os.environ.get("KEYSTONE_AIPORT_HOSTNAME", "").strip() or "keystone-aiport-2"
+        if ip2:
+            try:
+                addr = ipaddress.IPv4Address(ip2)
+                if not (addr.is_loopback or addr.is_unspecified or addr.is_multicast):
+                    specs.append((2, str(addr), host2))
+                    seen_ips.add(str(addr))
+            except ValueError:
+                LOG.warning("Ignoring invalid KEYSTONE_AIPORT_IP=%r", ip2)
+    next_slot = 3
+    for raw in os.environ.get("KEYSTONE_INPROC_AIPORTS", "").split(","):
+        tok = raw.strip()
+        if not tok:
+            continue
+        ip_part, _, host_part = tok.partition("=")
+        ip_s = ip_part.strip()
+        try:
+            addr = ipaddress.IPv4Address(ip_s)
+        except ValueError:
+            LOG.warning("Ignoring invalid KEYSTONE_INPROC_AIPORTS entry %r", tok)
+            continue
+        if addr.is_loopback or addr.is_unspecified or addr.is_multicast or str(addr) in seen_ips:
+            continue
+        specs.append((next_slot, str(addr), host_part.strip() or f"keystone-aiport-{next_slot}"))
+        seen_ips.add(str(addr))
+        next_slot += 1
+    return specs
+
+
+def _register_inprocess_multi_aiports() -> None:
+    """Run 2..N Virtual AI Ports inside the single Keystone process sharing 1 set of VRAM models."""
+    try:
+        from keystone import aiport, app, discovery
+    except ImportError:
+        return
+    if getattr(app.KeystoneRuntime, "_inproc_multi_aiport_patched", False):
+        return
+
+    extra_local_ip: contextvars.ContextVar[str] = contextvars.ContextVar(
+        "_keystone_extra_aiport_local_ip", default=""
+    )
+    orig_pinned_connector = aiport.PinnedTCPConnector
+
+    def _local_ip_pinned_connector(*args: Any, **kwargs: Any) -> Any:
+        lip = extra_local_ip.get()
+        if lip and "local_addr" not in kwargs:
+            kwargs["local_addr"] = (lip, 0)
+        return orig_pinned_connector(*args, **kwargs)
+
+    aiport.PinnedTCPConnector = _local_ip_pinned_connector
+
+    orig_start = app.KeystoneRuntime.start
+    orig_stop = app.KeystoneRuntime.stop
+    orig_get_status = app.KeystoneRuntime.get_status
+    orig_live_activity = app.KeystoneRuntime._live_activity
+
+    async def _multi_aiport_start(self: Any) -> None:
+        self._extra_aiports = []
+        specs = [
+            (slot, ip, hname)
+            for slot, ip, hname in _parse_inproc_aiport_specs()
+            if ip != self.config.effective_aiport_advertise_ip
+        ]
+        if specs and self.config.aiport.enabled and not self.config.aiport.bind_host:
+            adv1 = self.config.effective_aiport_advertise_ip
+            if adv1 and not adv1.startswith("127.") and adv1 != "0.0.0.0":
+                self.config.aiport.bind_host = adv1
+
+        await orig_start(self)
+
+        if not specs or self.aiport is None:
+            return
+
+        base_state = Path(self.config.state_dir)
+        control_fp = self.aiport.expected_fingerprint
+
+        def _on_extra_reset() -> None:
+            if self.discovery is not None:
+                self.discovery.ensure_unicast_announce_loop()
+
+        for slot_idx, ap_ip, ap_hostname in specs:
+            try:
+                slot_state = base_state / f"aiport-{slot_idx}"
+                (slot_state / "aiport").mkdir(parents=True, exist_ok=True)
+                for pin_name in (
+                    "controller-control.pem",
+                    "controller-control.sha256",
+                    "controller-api.pem",
+                    "controller-api.sha256",
+                ):
+                    src_pin = base_state / pin_name
+                    dst_pin = slot_state / pin_name
+                    if src_pin.is_file() and not dst_pin.is_file():
+                        shutil.copy2(src_pin, dst_pin)
+
+                cfg_n = copy.deepcopy(self.config)
+                cfg_n.state_dir = slot_state
+                cfg_n.device.enabled = False
+                cfg_n.aiport.enabled = True
+                cfg_n.aiport.mac = ""
+                cfg_n.aiport.bind_host = ap_ip
+                cfg_n.aiport.advertise_ip = ap_ip
+                cfg_n.aiport.hostname = ap_hostname
+
+                ep = aiport.AiPortService(
+                    cfg_n,
+                    expected_fingerprint=control_fp,
+                    detector=self.aiport.detector,
+                    audio_vad=self.aiport.audio_vad,
+                    audio_classifier=self.aiport.audio_classifier,
+                    package_detector=self.aiport.package_detector,
+                    face_recognizer=self.faces,
+                    lpr=self.lpr,
+                    embedder=self.embedder if self.config.embeddings.enabled else None,
+                    history=self.history,
+                    on_reset=_on_extra_reset,
+                )
+                tok = extra_local_ip.set(ap_ip)
+                try:
+                    await ep.start()
+                finally:
+                    extra_local_ip.reset(tok)
+
+                self._extra_aiports.append(ep)
+                if self.discovery is not None:
+                    self.discovery._targets.append(
+                        discovery.DiscoveryTarget(
+                            mac=ep.mac,
+                            advertise_ip=ep.advertise_ip,
+                            hostname=ap_hostname,
+                            info_provider=ep.get_discovery_info,
+                            adopted_provider=lambda _ep=ep: _ep.adopted,
+                        )
+                    )
+                    self.discovery.ensure_unicast_announce_loop()
+                LOG.info(
+                    "In-process shared-VRAM AI Port #%d ready (hostname=%s, MAC=%s, IP=%s, adopted=%s, 0 MiB extra model VRAM)",
+                    slot_idx,
+                    ap_hostname,
+                    ep.mac,
+                    ep.advertise_ip,
+                    ep.adopted,
+                )
+            except Exception as exc:
+                LOG.error(
+                    "Failed to start in-process AI Port #%d (%s @ %s): %s",
+                    slot_idx,
+                    ap_hostname,
+                    ap_ip,
+                    exc,
+                )
+
+        if self._extra_aiports and self.worker is not None:
+            all_ports = [self.aiport, *self._extra_aiports]
+
+            async def _wait_all_ports_idle() -> None:
+                for p in all_ports:
+                    await p.wait_for_detection_idle()
+
+            self.worker.wait_for_live_detection = _wait_all_ports_idle
+
+    async def _multi_aiport_stop(self: Any) -> None:
+        extras = list(getattr(self, "_extra_aiports", ()) or ())
+        for ep in extras:
+            try:
+                await ep.close_flv_sinks()
+            except Exception:
+                pass
+        for ep in extras:
+            try:
+                await ep.stop()
+            except Exception:
+                LOG.exception("In-process extra AI Port shutdown error")
+        self._extra_aiports = []
+        await orig_stop(self)
+
+    def _multi_aiport_get_status(self: Any) -> dict[str, Any]:
+        st = orig_get_status(self)
+        extras = list(getattr(self, "_extra_aiports", ()) or ())
+        if not extras:
+            return st
+        base_aip = dict(st.get("aiport") or {})
+        primary_on = bool(base_aip.get("enabled", True))
+        port_total = (1 if primary_on else 0) + len(extras)
+        port_conn = (1 if (primary_on and base_aip.get("connected")) else 0) + sum(
+            1 for ep in extras if ep.connected
+        )
+        cams = [dict(c) for c in (base_aip.get("pairedCameras") or [])]
+        smart_evts = int(base_aip.get("totalSmartEvents") or 0)
+        pkg = dict(base_aip.get("packageDetection") or {})
+        tot_pkgs = int(pkg.get("totalPackages") or base_aip.get("totalPackages") or 0)
+        tot_audio = int(base_aip.get("totalAudioEvents") or 0)
+        tot_faces = int(base_aip.get("totalFaces") or 0)
+        tot_plates = int(base_aip.get("totalPlates") or 0)
+        extra_statuses: list[dict[str, Any]] = []
+        for idx, ep in enumerate(extras, start=2):
+            est = ep.status()
+            extra_statuses.append(est)
+            smart_evts += int(est.get("totalSmartEvents") or 0)
+            tot_pkgs += int((est.get("packageDetection") or {}).get("totalPackages") or 0)
+            tot_audio += int(est.get("totalAudioEvents") or 0)
+            tot_faces += int(est.get("totalFaces") or 0)
+            tot_plates += int(est.get("totalPlates") or 0)
+            for cam in est.get("pairedCameras") or []:
+                if isinstance(cam, dict):
+                    c_copy = dict(cam)
+                    raw_name = str(c_copy.get("name") or c_copy.get("deviceId") or "cam")
+                    c_copy["name"] = f"[P{idx}] {raw_name}"
+                    cams.append(c_copy)
+        pkg["totalPackages"] = tot_pkgs
+        base_aip["pairedCameras"] = cams
+        base_aip["totalSmartEvents"] = smart_evts
+        base_aip["packageDetection"] = pkg
+        base_aip["totalAudioEvents"] = tot_audio
+        base_aip["totalFaces"] = tot_faces
+        base_aip["totalPlates"] = tot_plates
+        base_aip["_portTotal"] = port_total
+        base_aip["_portConnected"] = port_conn
+        st["aiport"] = base_aip
+        st["extraAiports"] = extra_statuses
+        return st
+
+    def _multi_aiport_live_activity(self: Any) -> list[dict[str, Any]]:
+        items = list(orig_live_activity(self))
+        for ep in getattr(self, "_extra_aiports", ()) or ():
+            items.extend(ep.recent_activity)
+        items.sort(key=lambda item: item.get("timestamp", 0), reverse=True)
+        return items[:64]
+
+    app.KeystoneRuntime.start = _multi_aiport_start
+    app.KeystoneRuntime.stop = _multi_aiport_stop
+    app.KeystoneRuntime.get_status = _multi_aiport_get_status
+    app.KeystoneRuntime._live_activity = _multi_aiport_live_activity
+    app.KeystoneRuntime._inproc_multi_aiport_patched = True
+
+
 def _apply_gpu_patches() -> None:
     _register_flagship_models()
+    _register_inprocess_multi_aiports()
     if not _cuda_enabled():
         return
 

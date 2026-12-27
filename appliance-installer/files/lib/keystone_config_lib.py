@@ -106,8 +106,10 @@ HOST_ENV_KEYS = (
     "WHISPER_COMPUTE_TYPE",
     "WHISPER_COMPUTE_PIN",
     "WHISPER_MODEL_TTL",
-    # Second AI Port overlay (docker-compose.aiport.yml); its own identity is not in a backup either.
+    # Second AI Port overlay (in-process shared-VRAM mode or separate multi-GPU docker-compose.aiport.yml).
     "KEYSTONE_AIPORT2_ENABLED",
+    "KEYSTONE_AIPORT2_INPROC",
+    "KEYSTONE_INPROC_AIPORTS",
     "AIPORT2_VISIBLE_DEVICES",
     "KEYSTONE_AIPORT_CONTAINER",
     "KEYSTONE_AIPORT_IP",
@@ -1506,7 +1508,11 @@ def save_all_settings(paths: AppliancePaths, s: ApplianceSettings, *, check_netw
                     subnet = str(ipaddress.IPv4Network(f"{s.aiport2_ip.strip()}/24", strict=False))
             if not gw:
                 gw = (s.static_gateway.strip() if s.network_mode == "static" else "") or rt_gw or s.controller_ip.strip()
+        ks_pin_u = s.keystone_gpu_uuid.strip() or "all"
+        ap2_pin_u = s.aiport2_gpu_uuid.strip() or "all"
+        sep_gpu = pin_mode == "manual" and ap2_pin_u not in ("", "all", ks_pin_u)
         env_updates["KEYSTONE_AIPORT2_ENABLED"] = "true"
+        env_updates["KEYSTONE_AIPORT2_INPROC"] = "false" if sep_gpu else "true"
         env_updates["KEYSTONE_AIPORT_IP"] = s.aiport2_ip.strip()
         env_updates["KEYSTONE_AIPORT_HOSTNAME"] = s.aiport2_hostname.strip() or "keystone-aiport-2"
         env_updates["KEYSTONE_AIPORT_PARENT_IFACE"] = parent

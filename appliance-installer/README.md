@@ -88,7 +88,7 @@ Plug any **4:3 (`80x25+`)** or **16:9 (`120x34+`..`320x90`)** monitor and USB ke
   * **`2` or `B`** — Reboot Appliance
   * **`3` or `S`** — Shutdown Appliance (plays 3 beeps + neural voice announcement)
   * **`4` or `C`** — Open the **8-Tab `tty1` Configuration Center**:
-    1. **Protect:** Protect IPv4, live `:443`/`:7442` probe, Advertise IP (blank = automatic, it follows DHCP and static changes; a typed address is pinned), AI Key/AI Port toggles, optional **2nd Virtual AI Port (`UP AI PORT X` #2, `+10` cameras on a dedicated `macvlan` LAN IPv4)**, Trusted Peers, API Key
+    1. **Protect:** Protect IPv4, live `:443`/`:7442` probe, Advertise IP (blank = automatic, it follows DHCP and static changes; a typed address is pinned), AI Key/AI Port toggles, optional **2nd Virtual AI Port (`UP AI PORT X` #2, `+10` cameras on a secondary LAN IPv4 sharing the loaded GPU models in-process with `0 MiB` duplicate model VRAM)**, Trusted Peers, API Key
     2. **Network:** Hostname, NIC selector, DHCP vs Static IPv4 (CIDR, Gateway, DNS; see section 7), UFW auto-scope, SSH `:22` & LAN Web UI `:8088`
     3. **GPUs:** `nvidia_rs` driver telemetry, Auto vs Manual GPU UUID pinning (`Keystone`, `Whisper`, `Ollama`, `2nd AI Port`), NVDEC mode
     4. **Detectors:** Object detector (`dfine_x`/`yolox_x`), FPS, thresholds, crops, Package (`x_fp16`), Face (`scrfd_10g`), GFPGAN/RealESRGAN, LPR + Known Vehicles, Silero VAD & YAMNet
