@@ -228,6 +228,7 @@ def main() -> int:
     env_Updates: dict[str, str] = {
         "KEYSTONE_AUTOCONFIG_MODE": mode,
         "KEYSTONE_VISIBLE_DEVICES": ks_gpu["uuid"],
+        "AIPORT2_VISIBLE_DEVICES": ks_gpu["uuid"],
         "OLLAMA_VISIBLE_DEVICES": ol_gpu["uuid"],
         "WHISPER_VISIBLE_DEVICES": ol_gpu["uuid"],
         "WHISPER_COMPUTE_TYPE": whisper_compute,

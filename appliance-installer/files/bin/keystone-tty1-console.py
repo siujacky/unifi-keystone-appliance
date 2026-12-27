@@ -102,6 +102,99 @@ WHISPER_ADDR = ("127.0.0.1", 8000)
 WHISPER_PS_URL = "http://127.0.0.1:8000/api/ps"
 
 _HTTP_JSON_CACHE: dict[str, tuple[dict[str, Any] | None, float]] = {}
+_ACTIVE_KEYSTONE_DIR: Path | None = None
+
+
+def read_extra_aiport_urls(kdir: Path) -> list[str]:
+    env = read_env_map(kdir / ".env")
+    urls: list[str] = []
+    for raw in env.get("KEYSTONE_EXTRA_AIPORT_URLS", "").split(","):
+        tok = raw.strip()
+        if not tok:
+            continue
+        url = tok if "://" in tok else f"http://{tok}:8088/api/status"
+        if url not in urls:
+            urls.append(url)
+    if env.get("KEYSTONE_AIPORT2_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}:
+        lip = env.get("KEYSTONE_AIPORT_LOCAL_IP", "").strip() or "172.30.254.2"
+        url2 = f"http://{lip}:8088/api/status"
+        if url2 not in urls:
+            urls.append(url2)
+    return urls
+
+
+def merge_extra_aiports(
+    ks: dict[str, Any] | None,
+    extra_statuses: list[dict[str, Any] | None],
+) -> dict[str, Any] | None:
+    if not ks or not extra_statuses:
+        return ks
+    merged = dict(ks)
+    base_aip = dict(ks.get("aiport") or {})
+    primary_on = bool(base_aip.get("enabled", True))
+    port_total = (1 if primary_on else 0) + len(extra_statuses)
+    port_conn = 1 if (primary_on and base_aip.get("connected")) else 0
+
+    cams = [dict(c) for c in (base_aip.get("pairedCameras") or [])]
+    pkg = dict(base_aip.get("packageDetection") or {})
+    vad = dict(base_aip.get("audioVad") or {})
+    yam = dict(base_aip.get("audioClassifier") or {})
+    lpr = dict(ks.get("lpr") or {})
+    fac = dict(ks.get("faces") or {})
+    inf = {k: dict(v) for k, v in (ks.get("inference") or {}).items() if isinstance(v, dict)}
+    smart_evts = int(base_aip.get("totalSmartEvents") or 0)
+
+    for idx, extra in enumerate(extra_statuses, start=2):
+        if not isinstance(extra, dict):
+            continue
+        eaip = extra.get("aiport") or {}
+        if eaip.get("connected"):
+            port_conn += 1
+        smart_evts += int(eaip.get("totalSmartEvents") or 0)
+        for cam in eaip.get("pairedCameras") or []:
+            if isinstance(cam, dict):
+                c_copy = dict(cam)
+                raw_name = str(c_copy.get("name") or c_copy.get("deviceId") or "cam")
+                c_copy["name"] = f"[P{idx}] {raw_name}"
+                cams.append(c_copy)
+        epkg = eaip.get("packageDetection") or {}
+        pkg["scansRun"] = int(pkg.get("scansRun") or 0) + int(epkg.get("scansRun") or 0)
+        pkg["totalPackages"] = int(pkg.get("totalPackages") or 0) + int(epkg.get("totalPackages") or 0)
+        evad = eaip.get("audioVad") or {}
+        vad["framesInferred"] = int(vad.get("framesInferred") or 0) + int(evad.get("framesInferred") or 0)
+        eyam = eaip.get("audioClassifier") or {}
+        yam["windowsInferred"] = int(yam.get("windowsInferred") or 0) + int(eyam.get("windowsInferred") or 0)
+        elpr = extra.get("lpr") or {}
+        lpr["framesScanned"] = int(lpr.get("framesScanned") or 0) + int(elpr.get("framesScanned") or 0)
+        lpr["platesRecognized"] = int(lpr.get("platesRecognized") or 0) + int(elpr.get("platesRecognized") or 0)
+        efac = extra.get("faces") or {}
+        fac["eventsScanned"] = int(fac.get("eventsScanned") or 0) + int(efac.get("eventsScanned") or 0)
+        fac["facesMatched"] = int(fac.get("facesMatched") or 0) + int(efac.get("facesMatched") or 0)
+        for ikey, ival in (extra.get("inference") or {}).items():
+            if not isinstance(ival, dict):
+                continue
+            cur = inf.setdefault(ikey, dict(ival))
+            if cur is not ival:
+                cur["runs"] = int(cur.get("runs") or 0) + int(ival.get("runs") or 0)
+                cur["failures"] = int(cur.get("failures") or 0) + int(ival.get("failures") or 0)
+                cur["fellBack"] = bool(cur.get("fellBack")) or bool(ival.get("fellBack"))
+                t_a = int(cur.get("lastSuccessAt") or 0)
+                t_b = int(ival.get("lastSuccessAt") or 0)
+                if max(t_a, t_b) > 0:
+                    cur["lastSuccessAt"] = max(t_a, t_b)
+
+    base_aip["pairedCameras"] = cams
+    base_aip["totalSmartEvents"] = smart_evts
+    base_aip["packageDetection"] = pkg
+    base_aip["audioVad"] = vad
+    base_aip["audioClassifier"] = yam
+    base_aip["_portTotal"] = port_total
+    base_aip["_portConnected"] = port_conn
+    merged["aiport"] = base_aip
+    merged["lpr"] = lpr
+    merged["faces"] = fac
+    merged["inference"] = inf
+    return merged
 
 # 16-color Linux virtual console ANSI palette
 RST = "\033[0m"
@@ -622,12 +715,16 @@ def collect_models(
     return rows
 
 
-def gather_snapshot(sampler: CpuSampler) -> TelemetrySnapshot:
+def gather_snapshot(sampler: CpuSampler, kdir: Path | None = None) -> TelemetrySnapshot:
     cpu_pct, max_core_pct = sampler.sample()
     temps = read_hwmon_temps()
     mem_used, mem_total, uptime_s, load = read_mem_uptime_load()
     gpus, gpu_procs = query_gpus()
     ks = fetch_json(KEYSTONE_STATUS_URL)
+    active_dir = kdir or _ACTIVE_KEYSTONE_DIR or Path(os.environ.get("KEYSTONE_DIR", "/opt/keystone"))
+    extra_urls = read_extra_aiport_urls(active_dir)
+    if ks and extra_urls:
+        ks = merge_extra_aiports(ks, [fetch_json(u, timeout=0.45) for u in extra_urls])
     ollama_tags = fetch_json_cached(OLLAMA_TAGS_URL, ttl_s=20.0)
     ollama_ps = fetch_json_cached(OLLAMA_PS_URL, ttl_s=5.0)
     pg_up = tcp_alive(POSTGRES_ADDR)
@@ -1051,12 +1148,19 @@ def render_monitor_frame(
     p_name = plain_text(str(ctrl.get("consoleName") or "Protect").strip()) or "Protect"
     p_ver = str(ctrl.get("protectVersion") or "?")[:12]
     ak_b = f"{GRN}OK{RST}" if ctrl.get("connected") else f"{YLW}WAIT{RST}"
-    ap_b = f"{GRN}OK{RST}" if aip.get("connected") else f"{YLW}WAIT{RST}"
+    p_tot = int(aip.get("_portTotal") or 1)
+    p_con = int(aip.get("_portConnected") or (1 if aip.get("connected") else 0))
+    if p_tot > 1:
+        ap_b = f"{GRN}{p_con}/{p_tot} OK{RST}" if p_con == p_tot else (f"{YLW}{p_con}/{p_tot} ADPT{RST}" if p_con > 0 else f"{YLW}0/{p_tot} WAIT{RST}")
+        ap_short = f"{GRN}{p_con}/{p_tot}{RST}" if p_con == p_tot else f"{YLW}{p_con}/{p_tot}{RST}"
+    else:
+        ap_b = f"{GRN}OK{RST}" if aip.get("connected") else f"{YLW}WAIT{RST}"
+        ap_short = ap_b
     db_b = f"{GRN}OK{RST}" if sdb.get("state") == "connected" else f"{YLW}WAIT{RST}"
 
     def h2_for(name: str, short: bool) -> str:
         if short:
-            return f" Svc: KS[{ks_b}] PG[{pg_b}] WH[{wh_b}] OL[{ol_b}] | {name}({p_ver}): K[{ak_b}] DB[{db_b}] P[{ap_b}]"
+            return f" Svc: KS[{ks_b}] PG[{pg_b}] WH[{wh_b}] OL[{ol_b}] | {name}({p_ver}): K[{ak_b}] DB[{db_b}] P[{ap_short}]"
         return (
             f" Services: Keystone[{ks_b}] Postgres[{pg_b}] Whisper[{wh_b}] Ollama[{ol_b}]  |  "
             f"Protect: {BOLD}{name}{RST} (v{p_ver}) -> AI-Key[{ak_b}] Search-DB[{db_b}] AI-Port[{ap_b}]"
@@ -1354,6 +1458,12 @@ class ConfigTuiController:
                 MenuField("aiport_restream_tls", "AI Port RTSPS TLS Restream (:7441)", "bool", help_text="Off = plain RTSP :7447 (lowest CPU), On = RTSPS :7441"),
                 MenuField("trusted_peers", "Extra Trusted Protect CIDRs/IPs", "text", help_text="Comma-separated NAT/routed VLAN source IPs (optional)"),
                 MenuField("controller_api_key", "Protect Integration API Key", "secret", help_text="Optional local Protect API key to pull friendly camera names"),
+                MenuField("aiport2_enabled", "2nd Virtual AI Port (+10 Cams, macvlan)", "bool", help_text="Runs 2nd UP AI PORT X container on its own dedicated LAN IPv4"),
+                MenuField("aiport2_ip", "2nd AI Port Dedicated LAN IPv4", "text", help_text="Unused LAN IPv4 on same subnet (required when 2nd AI Port is ON)"),
+                MenuField("aiport2_hostname", "2nd AI Port Hostname", "text", help_text="Shown in UniFi Protect Devices list (default: keystone-aiport-2)"),
+                MenuField("aiport2_parent_iface", "2nd AI Port Parent NIC (blank=auto)", "text", help_text="Blank = primary LAN NIC (e.g. enp3s0 / eth0) for macvlan"),
+                MenuField("aiport2_subnet", "2nd AI Port LAN CIDR (blank=auto)", "text", help_text="Blank = auto-detect from parent NIC (e.g. 192.168.1.0/24)"),
+                MenuField("aiport2_gateway", "2nd AI Port Gateway IPv4 (blank=auto)", "text", help_text="Blank = default LAN gateway or UniFi Protect IPv4"),
             ]
         if tkey == "network":
             return self.network_rows([
@@ -1374,6 +1484,7 @@ class ConfigTuiController:
                 MenuField("keystone_gpu_uuid", "Keystone Pipelines GPU UUID", "choice", choices=gchoices, help_text="Used when policy = manual"),
                 MenuField("whisper_gpu_uuid", "Whisper STT GPU UUID", "choice", choices=gchoices, help_text="Used when policy = manual"),
                 MenuField("ollama_gpu_uuid", "Ollama Vision-LLM GPU UUID", "choice", choices=gchoices, help_text="Used when policy = manual"),
+                MenuField("aiport2_gpu_uuid", "2nd AI Port Pipelines GPU UUID", "choice", choices=gchoices, help_text="Used when policy = manual (shares ONNX weights read-only)"),
                 MenuField("ffmpeg_hwaccel", "Camera Video Decode Backend", "choice", choices=("auto", "none"), help_text="auto = NVIDIA NVDEC (-hwaccel cuda)"),
                 MenuField("restart_on_gpu_loss", "Auto-Restart Container on GPU Context Loss", "bool"),
                 MenuField("act_run_autoconfig", "[ Re-Run GPU Topology & CDI Autoconfig Now ]", "action", help_text="Refreshes /var/run/cdi/nvidia.yaml + nvdriver-cdi-patch"),
@@ -1577,6 +1688,15 @@ def compose_argv(kdir: str) -> list[str]:
     ]
 
 
+def aiport_compose_argv(kdir: str) -> list[str]:
+    """`docker compose` prefix for the optional secondary Virtual AI Port overlay."""
+    return [
+        "/usr/bin/docker", "compose",
+        "--project-directory", kdir,
+        "-f", f"{kdir}/docker-compose.aiport.yml",
+    ]
+
+
 def last_line(res: subprocess.CompletedProcess[str], default: str, room: int = 64) -> str:
     """The last line a failed command printed, cut to `room` characters and safe to draw."""
     # Output that is only blank lines has no last line to show; nothing a command printed may draw on the screen.
@@ -1600,6 +1720,19 @@ def execute_appliance_action(paths: AppliancePaths, action_key: str) -> tuple[st
             [*compose_argv(kdir), "up", "-d", "--force-recreate", "keystone", "ollama", "whisper"], timeout=240
         )
         if res.returncode == 0:
+            cur_env = stored_env(paths) or {}
+            ap2_flag = cur_env.get("KEYSTONE_AIPORT2_ENABLED", "").strip().lower()
+            if (paths.keystone_dir / "docker-compose.aiport.yml").is_file():
+                if ap2_flag in {"1", "true", "yes", "on"}:
+                    run_privileged(
+                        ["/usr/bin/install", "-d", "-m", "0700", "-o", "10001", "-g", "10001", f"{kdir}/state-aiport-2"],
+                        timeout=15,
+                    )
+                    ap2 = run_privileged([*aiport_compose_argv(kdir), "up", "-d", "--force-recreate"], timeout=180)
+                    if ap2.returncode != 0:
+                        return (BG_DANGER, f"2ND AI PORT ERROR: {last_line(ap2, 'aiport-2 failed')}")
+                elif ap2_flag in {"0", "false", "no", "off"}:
+                    run_privileged([*aiport_compose_argv(kdir), "down"], timeout=60)
             wbin = Path("/usr/local/bin/keystone-vram-warmup")
             if wbin.is_file():
                 warm = run_privileged(["/usr/bin/python3", str(wbin), "--keystone-dir", kdir], timeout=120)
@@ -2801,6 +2934,8 @@ def main() -> int:
         paths.keystone_dir = Path(args.keystone_dir).resolve()
     if args.state_json:
         paths.appliance_state_path = Path(args.state_json).resolve()
+    global _ACTIVE_KEYSTONE_DIR
+    _ACTIVE_KEYSTONE_DIR = paths.keystone_dir
 
     sampler = CpuSampler()
     live_c, live_r = get_live_term_size()

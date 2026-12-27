@@ -1,0 +1,67 @@
+# Standalone secondary Virtual AI Port (+10 cameras per instance) on its own LAN IP via macvlan + CUDA CDI,
+# plus a private host-only /29 bridge (172.30.254.2:8088) so tty1/tty8 aggregate its live camera telemetry.
+# The installer creates ./state-aiport-2 (mode 0700, owner 10001:10001). Each further instance needs its own
+# state directory with that owner, or the container (uid 10001) cannot write its identity and restarts in a loop.
+name: keystone-aiport-2
+
+services:
+  keystone-aiport-2:
+    image: ghcr.io/seearms/keystone:${KEYSTONE_IMAGE_TAG:-latest}-cuda
+    container_name: ${KEYSTONE_AIPORT_CONTAINER:-keystone-aiport-2}
+    restart: always
+    runtime: nvidia
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    group_add:
+      - ${KEYSTONE_CONFIG_GID:-10001}
+    networks:
+      keystone_lan:
+        ipv4_address: ${KEYSTONE_AIPORT_IP:-192.0.2.61}
+        gw_priority: 100
+      keystone_aiport_local:
+        ipv4_address: ${KEYSTONE_AIPORT_LOCAL_IP:-172.30.254.2}
+        gw_priority: 0
+    volumes:
+      - ./state-aiport-2:/state
+      - ./state/models:/state/models:ro
+      - ./config.yaml:/config/config.yaml:ro
+      - ./gpu_all/sitecustomize.py:/usr/local/lib/python3.12/site-packages/sitecustomize.py:ro
+    environment:
+      NVIDIA_VISIBLE_DEVICES: ${AIPORT2_VISIBLE_DEVICES:-all}
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility,video
+      CUDA_DEVICE_ORDER: PCI_BUS_ID
+      KEYSTONE_ACCEL_PROVIDER: cuda
+      KEYSTONE_CONFIG: /config/config.yaml
+      KEYSTONE_STATE_DIR: /state
+      KEYSTONE_CONTROLLER_HOST: ${KEYSTONE_CONTROLLER_IP:?Set KEYSTONE_CONTROLLER_IP in .env}
+      KEYSTONE_CONTROLLER_API_KEY: ${KEYSTONE_CONTROLLER_API_KEY:-}
+      KEYSTONE_CONTROLLER_API_FINGERPRINT: ${KEYSTONE_CONTROLLER_API_FINGERPRINT:-}
+      KEYSTONE_DEVICE_ENABLED: "false"
+      KEYSTONE_AIPORT_ENABLED: "true"
+      KEYSTONE_AIPORT_HOSTNAME: ${KEYSTONE_AIPORT_HOSTNAME:-keystone-aiport-2}
+      KEYSTONE_AIPORT_ADVERTISE_IP: ${KEYSTONE_AIPORT_IP:-192.0.2.61}
+      # /state/models is mounted read-only, so this instance can only load models the appliance has
+      # prefetched. Keystone's built-in defaults are not among them, hence these two.
+      KEYSTONE_AIPORT_DETECTOR_VARIANT: ${KEYSTONE_AIPORT_DETECTOR_VARIANT:-dfine_x}
+      KEYSTONE_AIPORT_PACKAGE_QUANTIZATION: ${KEYSTONE_AIPORT_PACKAGE_QUANTIZATION:-x_fp16}
+      KEYSTONE_WEB_ENABLED: "true"
+      KEYSTONE_WEB_BIND_HOST: "0.0.0.0"
+      KEYSTONE_WEB_ALLOWED_CLIENTS: ${KEYSTONE_AIPORT_WEB_ALLOWED_CLIENTS:-127.0.0.1/32,172.30.254.0/29}
+
+networks:
+  keystone_lan:
+    driver: macvlan
+    driver_opts:
+      parent: ${KEYSTONE_AIPORT_PARENT_IFACE:?Set KEYSTONE_AIPORT_PARENT_IFACE}
+    ipam:
+      config:
+        - subnet: ${KEYSTONE_AIPORT_SUBNET:-192.0.2.0/24}
+          gateway: ${KEYSTONE_AIPORT_GATEWAY:-192.0.2.1}
+  keystone_aiport_local:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${KEYSTONE_AIPORT_LOCAL_SUBNET:-172.30.254.0/29}
+          gateway: ${KEYSTONE_AIPORT_LOCAL_GATEWAY:-172.30.254.1}

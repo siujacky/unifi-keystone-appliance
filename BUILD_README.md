@@ -83,11 +83,11 @@ UniFi Protect caps each AI Port device at **30 capacity points (`10 × 1080p` ca
 
 To add **+10 cameras per Virtual AI Port** across extra RTX 4060 cards:
 1. Keep **1 Primary `keystone` + `keystone-postgres` + `keystone-whisper`** on GPU #0 (`192.168.1.50`). That single AI Key serves *Find Anything*, Face/Plate indexing, and Speech-to-Text for the entire NVR.
-2. For each additional 10-camera block, create an isolated state folder and launch a lightweight **AI-Port-only** container (`KEYSTONE_DEVICE_ENABLED: "false"`) on its own LAN IP (e.g., `192.168.1.51`, `.52`, `.53`) using `docker-compose.aiport.yml`:
+2. For each additional 10-camera block, create an isolated state folder and launch a lightweight **AI-Port-only** container (`KEYSTONE_DEVICE_ENABLED: "false"`) on its own LAN IP (e.g., `192.168.1.51`, `.52`, `.53`) using `docker-compose.aiport.yml` (or enable **`2nd Virtual AI Port (+10 Cams, macvlan)`** directly in `tty1` → **Tab 1 (`Protect`)**):
    ```bash
    sudo install -d -m 0700 -o 10001 -g 10001 /opt/keystone/state-aiport-2
    ```
-3. Add `runtime: nvidia`, mount `./gpu_all/sitecustomize.py:/usr/local/lib/python3.12/site-packages/sitecustomize.py:ro` and `./state/models:/state/models:ro` (so all AI Port containers share the same read-only ONNX weights on disk without re-downloading!), and set `NVIDIA_VISIBLE_DEVICES: <RTX-4060-#2-UUID>`.
+3. `docker-compose.aiport.yml` attaches both a `macvlan` LAN interface (`KEYSTONE_AIPORT_IP`, e.g. `192.168.1.51` for UniFi Protect `:443` adoption & `:10001/udp` discovery) and a private host-only `/29` bridge (`172.30.254.2:8088`) so `tty1` and `tty8` automatically aggregate all `2/2` AI Port statuses, `[P2]` paired cameras, and CUDA inference totals onto one unified NOC dashboard (`~558 MiB` extra VRAM per AI-Port-only container, sharing `./state/models:ro` and `./gpu_all/sitecustomize.py:ro`).
 4. Each extra RTX 4060 easily runs **2 to 3 Virtual AI Port containers (`20 – 30 × 1080p` cameras per card)** at ~35–45W.
 
 ---

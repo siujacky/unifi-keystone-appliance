@@ -273,8 +273,10 @@ def main() -> int:
         ks_u = cur_env.get("KEYSTONE_VISIBLE_DEVICES", "")
         ol_u = cur_env.get("OLLAMA_VISIBLE_DEVICES", "")
         wh_u = cur_env.get("WHISPER_VISIBLE_DEVICES", "")
+        ap2_u = cur_env.get("AIPORT2_VISIBLE_DEVICES", "")
+        pinned = (ks_u, ol_u, wh_u, *((ap2_u,) if ap2_u else ()))
         # "all" is the configurator's default for every pin, Keystone's included, and must not count as removed.
-        if all(ol_gpu_ok(u, installed_uuids) for u in (ks_u, ol_u, wh_u)):
+        if all(ol_gpu_ok(u, installed_uuids) for u in pinned):
             ks_gpu = installed_uuids.get(ks_u, gpus[0])
             ol_gpu = installed_uuids.get(ol_u, gpus[0])
             mode = "manual-pinned"
@@ -312,6 +314,7 @@ def main() -> int:
     env_updates: dict[str, str] = {
         "KEYSTONE_AUTOCONFIG_MODE": mode,
         "KEYSTONE_VISIBLE_DEVICES": ks_gpu["uuid"],
+        "AIPORT2_VISIBLE_DEVICES": ks_gpu["uuid"],
         "OLLAMA_VISIBLE_DEVICES": ol_gpu["uuid"],
         "WHISPER_VISIBLE_DEVICES": ol_gpu["uuid"],
         "WHISPER_COMPUTE_TYPE": whisper_compute,

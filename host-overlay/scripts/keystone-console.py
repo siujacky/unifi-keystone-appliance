@@ -56,6 +56,125 @@ def read_pinned_keystone_uuid() -> str:
         pass
     return KEYSTONE_PINNED_UUID
 
+
+def _read_simple_env(kdir: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    env_path = f"{kdir}/.env"
+    if not os.path.isfile(env_path):
+        return out
+    try:
+        with open(env_path, encoding="utf-8") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s or s.startswith("#") or "=" not in s:
+                    continue
+                k, _, v = s.partition("=")
+                val = v.strip()
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                    val = val[1:-1]
+                out[k.strip()] = val
+    except OSError:
+        pass
+    return out
+
+
+def is_aiport2_enabled(kdir: str) -> bool:
+    val = _read_simple_env(kdir).get("KEYSTONE_AIPORT2_ENABLED", "").strip().lower()
+    return val in {"1", "true", "yes", "on"}
+
+
+def read_extra_aiport_urls(kdir: str) -> list[str]:
+    env = _read_simple_env(kdir)
+    urls: list[str] = []
+    for raw in env.get("KEYSTONE_EXTRA_AIPORT_URLS", "").split(","):
+        tok = raw.strip()
+        if not tok:
+            continue
+        url = tok if "://" in tok else f"http://{tok}:8088/api/status"
+        if url not in urls:
+            urls.append(url)
+    if env.get("KEYSTONE_AIPORT2_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}:
+        lip = env.get("KEYSTONE_AIPORT_LOCAL_IP", "").strip()
+        if lip:
+            url2 = f"http://{lip}:8088/api/status"
+            if url2 not in urls:
+                urls.append(url2)
+    return urls
+
+
+def merge_extra_aiports(
+    ks: dict[str, Any] | None,
+    extra_statuses: list[dict[str, Any] | None],
+) -> dict[str, Any] | None:
+    if not ks or not extra_statuses:
+        return ks
+    merged = dict(ks)
+    base_aip = dict(ks.get("aiport") or {})
+    primary_on = bool(base_aip.get("enabled", True))
+    port_total = (1 if primary_on else 0) + len(extra_statuses)
+    port_conn = 1 if (primary_on and base_aip.get("connected")) else 0
+
+    cams = [dict(c) for c in (base_aip.get("pairedCameras") or [])]
+    pkg = dict(base_aip.get("packageDetection") or {})
+    vad = dict(base_aip.get("audioVad") or {})
+    yam = dict(base_aip.get("audioClassifier") or {})
+    lpr = dict(ks.get("lpr") or {})
+    fac = dict(ks.get("faces") or {})
+    inf = {k: dict(v) for k, v in (ks.get("inference") or {}).items() if isinstance(v, dict)}
+    smart_evts = int(base_aip.get("totalSmartEvents") or 0)
+
+    for idx, extra in enumerate(extra_statuses, start=2):
+        if not isinstance(extra, dict):
+            continue
+        eaip = extra.get("aiport") or {}
+        if eaip.get("connected"):
+            port_conn += 1
+        smart_evts += int(eaip.get("totalSmartEvents") or 0)
+        for cam in eaip.get("pairedCameras") or []:
+            if isinstance(cam, dict):
+                c_copy = dict(cam)
+                raw_name = str(c_copy.get("name") or c_copy.get("deviceId") or "cam")
+                c_copy["name"] = f"[P{idx}] {raw_name}"
+                cams.append(c_copy)
+        epkg = eaip.get("packageDetection") or {}
+        pkg["scansRun"] = int(pkg.get("scansRun") or 0) + int(epkg.get("scansRun") or 0)
+        pkg["totalPackages"] = int(pkg.get("totalPackages") or 0) + int(epkg.get("totalPackages") or 0)
+        evad = eaip.get("audioVad") or {}
+        vad["framesInferred"] = int(vad.get("framesInferred") or 0) + int(evad.get("framesInferred") or 0)
+        eyam = eaip.get("audioClassifier") or {}
+        yam["windowsInferred"] = int(yam.get("windowsInferred") or 0) + int(eyam.get("windowsInferred") or 0)
+        elpr = extra.get("lpr") or {}
+        lpr["framesScanned"] = int(lpr.get("framesScanned") or 0) + int(elpr.get("framesScanned") or 0)
+        lpr["platesRecognized"] = int(lpr.get("platesRecognized") or 0) + int(elpr.get("platesRecognized") or 0)
+        efac = extra.get("faces") or {}
+        fac["eventsScanned"] = int(fac.get("eventsScanned") or 0) + int(efac.get("eventsScanned") or 0)
+        fac["facesMatched"] = int(fac.get("facesMatched") or 0) + int(efac.get("facesMatched") or 0)
+        for ikey, ival in (extra.get("inference") or {}).items():
+            if not isinstance(ival, dict):
+                continue
+            cur = inf.setdefault(ikey, dict(ival))
+            if cur is not ival:
+                cur["runs"] = int(cur.get("runs") or 0) + int(ival.get("runs") or 0)
+                cur["failures"] = int(cur.get("failures") or 0) + int(ival.get("failures") or 0)
+                cur["fellBack"] = bool(cur.get("fellBack")) or bool(ival.get("fellBack"))
+                t_a = int(cur.get("lastSuccessAt") or 0)
+                t_b = int(ival.get("lastSuccessAt") or 0)
+                if max(t_a, t_b) > 0:
+                    cur["lastSuccessAt"] = max(t_a, t_b)
+
+    base_aip["pairedCameras"] = cams
+    base_aip["totalSmartEvents"] = smart_evts
+    base_aip["packageDetection"] = pkg
+    base_aip["audioVad"] = vad
+    base_aip["audioClassifier"] = yam
+    base_aip["_portTotal"] = port_total
+    base_aip["_portConnected"] = port_conn
+    merged["aiport"] = base_aip
+    merged["lpr"] = lpr
+    merged["faces"] = fac
+    merged["inference"] = inf
+    return merged
+
 # 16-color ANSI escapes (100% compatible with Linux virtual console TERM=linux)
 RST = "\033[0m"
 BOLD = "\033[1m"
@@ -523,6 +642,9 @@ def gather_snapshot(sampler: CpuSampler) -> TelemetrySnapshot:
     mem_used, mem_total, uptime_s, load = read_mem_uptime_load()
     gpus, gpu_procs = query_gpus()
     ks = fetch_json(KEYSTONE_STATUS_URL)
+    extra_urls = read_extra_aiport_urls(KEYSTONE_DIR)
+    if extra_urls:
+        ks = merge_extra_aiports(ks, [fetch_json(u, timeout=0.35) for u in extra_urls])
     ollama_tags = fetch_json_cached(OLLAMA_TAGS_URL, ttl_s=30.0)
     ollama_ps = fetch_json_cached(OLLAMA_PS_URL, ttl_s=6.0)
     pg_up = tcp_alive(POSTGRES_ADDR)
@@ -969,13 +1091,20 @@ def render_frame(
     p_name = (ctrl.get("consoleName") or "Protect").strip()
     p_ver = ctrl.get("protectVersion") or "?"
     ak_b = f"{GRN}OK{RST}" if ctrl.get("connected") else f"{YLW}WAIT{RST}"
-    ap_b = f"{GRN}OK{RST}" if aip.get("connected") else f"{YLW}WAIT{RST}"
+    p_tot = int(aip.get("_portTotal") or 1)
+    p_con = int(aip.get("_portConnected") or (1 if aip.get("connected") else 0))
+    if p_tot > 1:
+        ap_b = f"{GRN}{p_con}/{p_tot} OK{RST}" if p_con == p_tot else (f"{YLW}{p_con}/{p_tot} ADPT{RST}" if p_con > 0 else f"{YLW}0/{p_tot} WAIT{RST}")
+        ap_short = f"{GRN}{p_con}/{p_tot}{RST}" if p_con == p_tot else f"{YLW}{p_con}/{p_tot}{RST}"
+    else:
+        ap_b = f"{GRN}OK{RST}" if aip.get("connected") else f"{YLW}WAIT{RST}"
+        ap_short = ap_b
     db_b = f"{GRN}OK{RST}" if sdb.get("state") == "connected" else f"{YLW}WAIT{RST}"
 
     out: list[str] = []
     h1 = f" KEYSTONE CONSOLE (TTY8) | {adv_ip} | Up {fmt_uptime(snap.uptime_s)} | {term_cols}x{term_rows} | {now:%H:%M:%S}"
     svc = f" Svc: KS[{ks_b}] PG[{pg_b}] WH[{wh_b}] OL[{ol_b}] | "
-    badges = f"({p_ver}): K[{ak_b}] DB[{db_b}] P[{ap_b}]"
+    badges = f"({p_ver}): K[{ak_b}] DB[{db_b}] P[{ap_short}]"
     # A long Protect console name gives way, so that the badges ending the line stay on screen.
     room = max(1, term_cols - visible_len(svc) - visible_len(badges))
     h2 = svc + (p_name if len(p_name) <= room else f"{p_name[: room - 1]}~") + badges
@@ -1103,6 +1232,23 @@ def execute_action(action_key: str) -> tuple[str, str]:
             timeout=180,
         )
         if res.returncode == 0:
+            if is_aiport2_enabled(KEYSTONE_DIR) and os.path.isfile(f"{KEYSTONE_DIR}/docker-compose.aiport.yml"):
+                ap2 = run_privileged_cmd(
+                    [
+                        "/usr/bin/docker",
+                        "compose",
+                        "--project-directory",
+                        KEYSTONE_DIR,
+                        "-f",
+                        f"{KEYSTONE_DIR}/docker-compose.aiport.yml",
+                        "up",
+                        "-d",
+                        "--force-recreate",
+                    ],
+                    timeout=120,
+                )
+                if ap2.returncode != 0:
+                    return (BG_WARN, f"PRIMARY RELOADED — AI PORT #2 ERROR: {last_line(ap2, 'failed')}")
             if Path("/usr/local/bin/keystone-vram-warmup").is_file():
                 warm = run_privileged_cmd(["/usr/bin/python3", "/usr/local/bin/keystone-vram-warmup", "--keystone-dir", KEYSTONE_DIR], timeout=120)
                 if warm.returncode != 0:

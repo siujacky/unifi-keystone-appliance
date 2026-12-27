@@ -107,17 +107,23 @@ HOST_ENV_KEYS = (
     "WHISPER_COMPUTE_PIN",
     "WHISPER_MODEL_TTL",
     # Second AI Port overlay (docker-compose.aiport.yml); its own identity is not in a backup either.
+    "KEYSTONE_AIPORT2_ENABLED",
     "AIPORT2_VISIBLE_DEVICES",
     "KEYSTONE_AIPORT_CONTAINER",
     "KEYSTONE_AIPORT_IP",
     "KEYSTONE_AIPORT_HOSTNAME",
     "KEYSTONE_AIPORT_WEB_ENABLED",
     "KEYSTONE_AIPORT_WEB_BIND_HOST",
+    "KEYSTONE_AIPORT_WEB_ALLOWED_CLIENTS",
     "KEYSTONE_AIPORT_PARENT_IFACE",
     "KEYSTONE_AIPORT_SUBNET",
     "KEYSTONE_AIPORT_GATEWAY",
+    "KEYSTONE_AIPORT_LOCAL_SUBNET",
+    "KEYSTONE_AIPORT_LOCAL_GATEWAY",
+    "KEYSTONE_AIPORT_LOCAL_IP",
     "KEYSTONE_AIPORT_DETECTOR_VARIANT",  # model choices follow the GPU of the unit
     "KEYSTONE_AIPORT_PACKAGE_QUANTIZATION",
+    "KEYSTONE_EXTRA_AIPORT_URLS",
 )
 
 ARCHIVE_FORMAT = 2
@@ -708,6 +714,12 @@ class ApplianceSettings:
     aiport_enabled: bool = True
     aiport_hostname: str = "keystone-aiport"
     aiport_restream_tls: bool = False
+    aiport2_enabled: bool = False
+    aiport2_ip: str = ""
+    aiport2_hostname: str = "keystone-aiport-2"
+    aiport2_parent_iface: str = ""
+    aiport2_subnet: str = ""
+    aiport2_gateway: str = ""
 
     # 2. Network & Firewall
     system_hostname: str = "keystone-ai"
@@ -724,6 +736,7 @@ class ApplianceSettings:
     keystone_gpu_uuid: str = "all"
     whisper_gpu_uuid: str = "all"
     ollama_gpu_uuid: str = "all"
+    aiport2_gpu_uuid: str = "all"
     ffmpeg_hwaccel: str = "auto"  # auto | none
     restart_on_gpu_loss: bool = True
 
@@ -861,6 +874,12 @@ def load_all_settings(paths: AppliancePaths) -> ApplianceSettings:
         aiport_enabled=_yaml_truthy(yml.get("aiport", "enabled", True)),
         aiport_hostname=str(yml.get("aiport", "hostname", "keystone-aiport")),
         aiport_restream_tls=_yaml_truthy(yml.get("aiport", "restream_tls", False)),
+        aiport2_enabled=env.get("KEYSTONE_AIPORT2_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"},
+        aiport2_ip=env.get("KEYSTONE_AIPORT_IP", ""),
+        aiport2_hostname=env.get("KEYSTONE_AIPORT_HOSTNAME", "") or "keystone-aiport-2",
+        aiport2_parent_iface=env.get("KEYSTONE_AIPORT_PARENT_IFACE", ""),
+        aiport2_subnet=env.get("KEYSTONE_AIPORT_SUBNET", ""),
+        aiport2_gateway=env.get("KEYSTONE_AIPORT_GATEWAY", ""),
         system_hostname=sys_host,
         # str(): appliance.json edited by hand may hold a number or a list where text belongs
         network_iface=str(meta.network_iface or ""),
@@ -875,6 +894,7 @@ def load_all_settings(paths: AppliancePaths) -> ApplianceSettings:
         keystone_gpu_uuid=env.get("KEYSTONE_VISIBLE_DEVICES", "all"),
         whisper_gpu_uuid=env.get("WHISPER_VISIBLE_DEVICES", "all"),
         ollama_gpu_uuid=env.get("OLLAMA_VISIBLE_DEVICES", "all"),
+        aiport2_gpu_uuid=env.get("AIPORT2_VISIBLE_DEVICES", "") or env.get("KEYSTONE_VISIBLE_DEVICES", "all"),
         ffmpeg_hwaccel=str(yml.get("acceleration", "ffmpeg_hwaccel", "auto")),
         restart_on_gpu_loss=_yaml_truthy(yml.get("acceleration", "restart_on_gpu_loss", True)),
         detector_variant=str(yml.get("aiport", "detector_variant", "dfine_x")),
@@ -973,8 +993,42 @@ def validate_settings(
         # backslashes its own way, where read_env_map takes the line as it is.
         if re.search(r"""[\s$'"\\]""", secret.strip()) or not secret.strip().isprintable():
             errs.append(f"{label} must not contain spaces, quotes, $ or \\: .env cannot hold them unchanged")
-    if not s.device_enabled and not s.aiport_enabled:
+    if not s.device_enabled and not s.aiport_enabled and not s.aiport2_enabled:
         errs.append("Enable at least one of Virtual AI Key or Virtual AI Port")
+    if s.aiport2_enabled:
+        ap2_ip_str = s.aiport2_ip.strip()
+        ap2_ip_obj: ipaddress.IPv4Address | None = None
+        try:
+            ap2_ip_obj = ipaddress.IPv4Address(ap2_ip_str)
+            if ap2_ip_obj.is_loopback or ap2_ip_obj.is_unspecified or ap2_ip_obj.is_multicast:
+                errs.append(f"2nd AI Port IPv4 must be a unicast LAN address (got '{s.aiport2_ip}')")
+        except ValueError:
+            errs.append(f"2nd Virtual AI Port requires a dedicated LAN IPv4 address (got '{s.aiport2_ip}')")
+        if ap2_ip_obj is not None:
+            if ap2_ip_str == s.controller_ip.strip():
+                errs.append("2nd AI Port IPv4 must differ from the UniFi Protect Console IPv4")
+            if s.advertise_ip.strip() and ap2_ip_str == s.advertise_ip.strip():
+                errs.append("2nd AI Port IPv4 must differ from the primary Appliance Advertise IPv4")
+        ap2_host = s.aiport2_hostname.strip() or "keystone-aiport-2"
+        host_label = r"[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?"
+        if not re.fullmatch(rf"(?=.{{1,64}}$){host_label}([.]{host_label})*", ap2_host):
+            errs.append(f"Invalid 2nd AI Port hostname: '{s.aiport2_hostname}'")
+        if s.aiport2_parent_iface.strip() and not re.fullmatch(r"[A-Za-z0-9_.:-]{1,15}", s.aiport2_parent_iface.strip()):
+            errs.append(f"Invalid 2nd AI Port parent NIC: '{s.aiport2_parent_iface}'")
+        if s.aiport2_subnet.strip():
+            try:
+                ap2_net = ipaddress.IPv4Network(s.aiport2_subnet.strip(), strict=False)
+                if ap2_net.prefixlen < 8 or ap2_net.prefixlen > 30:
+                    errs.append(f"2nd AI Port subnet prefix must be /8../30 (got '{s.aiport2_subnet}')")
+                elif ap2_ip_obj is not None and ap2_ip_obj not in ap2_net:
+                    errs.append(f"2nd AI Port IPv4 '{ap2_ip_str}' is not inside subnet '{ap2_net}'")
+            except ValueError:
+                errs.append(f"Invalid 2nd AI Port IPv4 CIDR subnet: '{s.aiport2_subnet}'")
+        if s.aiport2_gateway.strip():
+            try:
+                ipaddress.IPv4Address(s.aiport2_gateway.strip())
+            except ValueError:
+                errs.append(f"Invalid 2nd AI Port gateway IPv4: '{s.aiport2_gateway}'")
     if s.gpu_pin_mode.strip().lower() not in {"auto", "manual"}:
         errs.append("GPU pin mode must be 'auto' or 'manual'")
     # Keystone lower-cases this value and treats an empty one as auto.
@@ -1429,6 +1483,43 @@ def save_all_settings(paths: AppliancePaths, s: ApplianceSettings, *, check_netw
         env_updates["KEYSTONE_VISIBLE_DEVICES"] = s.keystone_gpu_uuid.strip() or "all"
         env_updates["WHISPER_VISIBLE_DEVICES"] = s.whisper_gpu_uuid.strip() or "all"
         env_updates["OLLAMA_VISIBLE_DEVICES"] = s.ollama_gpu_uuid.strip() or "all"
+        if s.aiport2_enabled or "AIPORT2_VISIBLE_DEVICES" in env or s.aiport2_gpu_uuid.strip() not in ("", "all"):
+            env_updates["AIPORT2_VISIBLE_DEVICES"] = s.aiport2_gpu_uuid.strip() or "all"
+    if s.aiport2_enabled:
+        parent = s.aiport2_parent_iface.strip()
+        subnet = s.aiport2_subnet.strip()
+        gw = s.aiport2_gateway.strip()
+        if not (parent and subnet and gw):
+            rt_if, rt_gw, _rt_src = detect_default_route()
+            if not parent:
+                parent = s.network_iface.strip() or rt_if or "eth0"
+            if not subnet:
+                cand_cidr = s.static_ip_cidr.strip() if s.network_mode == "static" else ""
+                if not cand_cidr:
+                    for nic in list_network_interfaces():
+                        if nic.get("name") == parent and nic.get("ipv4"):
+                            cand_cidr = str(nic["ipv4"][0])
+                            break
+                try:
+                    subnet = str(ipaddress.IPv4Network(cand_cidr or f"{s.aiport2_ip.strip()}/24", strict=False))
+                except ValueError:
+                    subnet = str(ipaddress.IPv4Network(f"{s.aiport2_ip.strip()}/24", strict=False))
+            if not gw:
+                gw = (s.static_gateway.strip() if s.network_mode == "static" else "") or rt_gw or s.controller_ip.strip()
+        env_updates["KEYSTONE_AIPORT2_ENABLED"] = "true"
+        env_updates["KEYSTONE_AIPORT_IP"] = s.aiport2_ip.strip()
+        env_updates["KEYSTONE_AIPORT_HOSTNAME"] = s.aiport2_hostname.strip() or "keystone-aiport-2"
+        env_updates["KEYSTONE_AIPORT_PARENT_IFACE"] = parent
+        env_updates["KEYSTONE_AIPORT_SUBNET"] = subnet
+        env_updates["KEYSTONE_AIPORT_GATEWAY"] = gw
+        if not env.get("KEYSTONE_AIPORT_LOCAL_IP"):
+            env_updates["KEYSTONE_AIPORT_LOCAL_IP"] = "172.30.254.2"
+    elif "KEYSTONE_AIPORT2_ENABLED" in env:
+        env_updates["KEYSTONE_AIPORT2_ENABLED"] = "false"
+        if s.aiport2_ip.strip():
+            env_updates["KEYSTONE_AIPORT_IP"] = s.aiport2_ip.strip()
+        if s.aiport2_hostname.strip():
+            env_updates["KEYSTONE_AIPORT_HOSTNAME"] = s.aiport2_hostname.strip()
 
     yml = YamlConfigEditor(paths.config_path, fallback_template=paths.default_config_path)
     damage: ValueError | None = None

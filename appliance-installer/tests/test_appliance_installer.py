@@ -438,6 +438,149 @@ class ApplianceInstallerTestSuite(unittest.TestCase):
         tty8_unit = tty8_unit_file.read_text(encoding="utf-8")
         self.assertIn("/dev/tty8", tty8_unit)
 
+    def test_13_secondary_aiport_settings_validation_and_reload_lifecycle(self) -> None:
+        tui = load_module_from_path("keystone_tty1_aiport2_mod", BIN_DIR / "keystone-tty1-console.py")
+        with tempfile.TemporaryDirectory() as td:
+            paths = make_sandbox_paths(Path(td))
+            shutil.copy2(FILES_ROOT / "compose/docker-compose.aiport.yml", paths.keystone_dir / "docker-compose.aiport.yml")
+
+            # Default settings leave aiport2 off and write zero KEYSTONE_AIPORT* lines to .env
+            s = cfg_lib.load_all_settings(paths)
+            self.assertFalse(s.aiport2_enabled)
+            self.assertEqual(cfg_lib.validate_settings(s, check_network=False), [])
+            cfg_lib.save_all_settings(paths, s, check_network=False)
+            self.assertNotIn("KEYSTONE_AIPORT2_ENABLED", cfg_lib.read_env_map(paths.env_path))
+
+            # Default reload emits zero docker-compose.aiport.yml calls
+            calls: list[list[str]] = []
+
+            def fake_priv(argv: list[str], timeout: int = 180) -> subprocess.CompletedProcess[str]:
+                calls.append(list(argv))
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            with mock.patch.object(tui, "run_privileged", fake_priv):
+                style, msg = tui.execute_appliance_action(paths, "reload")
+            self.assertEqual(style, tui.BG_OK)
+            self.assertFalse(any("docker-compose.aiport.yml" in " ".join(c) for c in calls), calls)
+
+            # Enabling aiport2 validates dedicated LAN IPv4, collision rules, and subnet containment
+            s.aiport2_enabled = True
+            s.aiport2_ip = ""
+            self.assertTrue(any("2nd Virtual AI Port" in e for e in cfg_lib.validate_settings(s, check_network=False)))
+            s.aiport2_ip = s.controller_ip
+            self.assertTrue(any("must differ from the UniFi Protect" in e for e in cfg_lib.validate_settings(s, check_network=False)))
+            s.advertise_ip = "192.0.2.50"
+            s.aiport2_ip = "192.0.2.50"
+            self.assertTrue(any("must differ from the primary Appliance" in e for e in cfg_lib.validate_settings(s, check_network=False)))
+            s.aiport2_ip = "192.0.2.61"
+            s.aiport2_subnet = "198.51.100.0/24"
+            self.assertTrue(any("not inside subnet" in e for e in cfg_lib.validate_settings(s, check_network=False)))
+
+            # Valid aiport2 settings roundtrip cleanly and drive docker-compose.aiport.yml up/down
+            s.aiport2_subnet = "192.0.2.0/24"
+            s.aiport2_gateway = "192.0.2.1"
+            s.aiport2_parent_iface = "eth0"
+            s.aiport2_hostname = "keystone-aiport-2"
+            s.gpu_pin_mode = "manual"
+            s.aiport2_gpu_uuid = "GPU-00000000-0000-0000-0000-000000000002"
+            self.assertEqual(cfg_lib.validate_settings(s, check_network=False), [])
+            cfg_lib.save_all_settings(paths, s, check_network=False)
+
+            reloaded = cfg_lib.load_all_settings(paths)
+            self.assertTrue(reloaded.aiport2_enabled)
+            self.assertEqual(reloaded.aiport2_ip, "192.0.2.61")
+            self.assertEqual(reloaded.aiport2_parent_iface, "eth0")
+            self.assertEqual(reloaded.aiport2_subnet, "192.0.2.0/24")
+            self.assertEqual(reloaded.aiport2_gateway, "192.0.2.1")
+            self.assertEqual(reloaded.aiport2_gpu_uuid, "GPU-00000000-0000-0000-0000-000000000002")
+
+            calls.clear()
+            with mock.patch.object(tui, "run_privileged", fake_priv):
+                style, _msg = tui.execute_appliance_action(paths, "reload")
+            self.assertEqual(style, tui.BG_OK)
+            self.assertTrue(any("state-aiport-2" in " ".join(c) for c in calls), calls)
+            self.assertTrue(any("docker-compose.aiport.yml up -d --force-recreate" in " ".join(c) for c in calls), calls)
+
+            # Toggling aiport2 off writes KEYSTONE_AIPORT2_ENABLED=false and runs `down` on reload
+            reloaded.aiport2_enabled = False
+            cfg_lib.save_all_settings(paths, reloaded, check_network=False)
+            self.assertEqual(cfg_lib.read_env_map(paths.env_path).get("KEYSTONE_AIPORT2_ENABLED"), "false")
+            calls.clear()
+            with mock.patch.object(tui, "run_privileged", fake_priv):
+                style, _msg = tui.execute_appliance_action(paths, "reload")
+            self.assertEqual(style, tui.BG_OK)
+            self.assertTrue(any("docker-compose.aiport.yml down" in " ".join(c) for c in calls), calls)
+
+    def test_14_multi_aiport_telemetry_aggregation_on_tty1_and_tty8(self) -> None:
+        tui = load_module_from_path("keystone_tty1_merge_mod", BIN_DIR / "keystone-tty1-console.py")
+        primary = {
+            "advertiseIp": "192.0.2.50",
+            "control": {"connected": True, "consoleName": "NVR", "protectVersion": "7.4.119"},
+            "searchDb": {"state": "connected"},
+            "aiport": {
+                "enabled": True,
+                "connected": True,
+                "totalSmartEvents": 12,
+                "pairedCameras": [{"name": "FrontDoor", "framesAnalyzed": 500, "framesDropped": 0}],
+                "packageDetection": {"scansRun": 40, "totalPackages": 2},
+                "audioVad": {"framesInferred": 100},
+                "audioClassifier": {"windowsInferred": 25},
+            },
+            "lpr": {"framesScanned": 30, "platesRecognized": 3},
+            "faces": {"eventsScanned": 10, "facesMatched": 4},
+            "inference": {"aiport:dfine_x": {"provider": "CUDAExecutionProvider", "runs": 1000, "failures": 0}},
+        }
+        port2_waiting = {
+            "aiport": {
+                "enabled": True,
+                "connected": False,
+                "totalSmartEvents": 5,
+                "pairedCameras": [{"name": "Backyard", "framesAnalyzed": 250, "framesDropped": 0}],
+                "packageDetection": {"scansRun": 15, "totalPackages": 1},
+                "audioVad": {"framesInferred": 60},
+                "audioClassifier": {"windowsInferred": 10},
+            },
+            "lpr": {"framesScanned": 20, "platesRecognized": 1},
+            "faces": {"eventsScanned": 6, "facesMatched": 2},
+            "inference": {"aiport:dfine_x": {"provider": "CUDAExecutionProvider", "runs": 400, "failures": 0}},
+        }
+
+        merged = tui.merge_extra_aiports(primary, [port2_waiting])
+        assert merged is not None
+        self.assertEqual(merged["aiport"]["_portTotal"], 2)
+        self.assertEqual(merged["aiport"]["_portConnected"], 1)
+        self.assertEqual(merged["aiport"]["totalSmartEvents"], 17)
+        self.assertEqual([c["name"] for c in merged["aiport"]["pairedCameras"]], ["FrontDoor", "[P2] Backyard"])
+        self.assertEqual(merged["aiport"]["packageDetection"]["scansRun"], 55)
+        self.assertEqual(merged["lpr"]["platesRecognized"], 4)
+        self.assertEqual(merged["faces"]["facesMatched"], 6)
+        self.assertEqual(merged["inference"]["aiport:dfine_x"]["runs"], 1400)
+
+        snap = tui.TelemetrySnapshot(
+            cpu_pct=4.0, max_core_pct=10.0, temps={}, mem_used=4.0, mem_total=32.0, uptime_s=3600.0,
+            load=(0.2, 0.2, 0.2), gpus=[], gpu_procs={}, ks=merged, ollama_tags=None, ollama_ps=None,
+            pg_up=True, whisper_up=True, models=[], driver_badge="nvidia_rs",
+        )
+        wide_h2 = strip_ansi(tui.render_monitor_frame(140, 34, "CPU", 16, snap, 0, 0, None, None, None, "", False)[1])
+        narrow_h2 = strip_ansi(tui.render_monitor_frame(80, 25, "CPU", 16, snap, 0, 0, None, None, None, "", False)[1])
+        self.assertIn("AI-Port[1/2 ADPT]", wide_h2)
+        self.assertIn("P[1/2]", narrow_h2)
+
+        port2_connected = json.loads(json.dumps(port2_waiting))
+        port2_connected["aiport"]["connected"] = True
+        snap.ks = tui.merge_extra_aiports(primary, [port2_connected])
+        wide_ok = strip_ansi(tui.render_monitor_frame(140, 34, "CPU", 16, snap, 0, 0, None, None, None, "", False)[1])
+        self.assertIn("AI-Port[2/2 OK]", wide_ok)
+
+        overlay_tty8 = INSTALLER_ROOT.parent / "host-overlay" / "scripts" / "keystone-console.py"
+        if overlay_tty8.is_file():
+            tty8 = load_module_from_path("keystone_tty8_merge_mod", overlay_tty8)
+            m8 = tty8.merge_extra_aiports(primary, [port2_waiting])
+            assert m8 is not None
+            self.assertEqual(m8["aiport"]["_portTotal"], 2)
+            self.assertEqual(m8["aiport"]["_portConnected"], 1)
+            self.assertEqual([c["name"] for c in m8["aiport"]["pairedCameras"]], ["FrontDoor", "[P2] Backyard"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
