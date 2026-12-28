@@ -1,16 +1,23 @@
 #!/usr/bin/env python3
-"""Consented Interview Room Recording, Per-Camera Action/Transcript DB & Report Engine.
+"""Consented Interview Room Per-Camera Action/Transcript DB & Hierarchical 15m -> 1h Report Engine.
 
-Shared pure-Python 3.11+ library (zero third-party pip packages required) used by:
-  - sitecustomize.py inside the keystone container (untruncated STT/action tap + lossless FLV->MP4 & 60s STT)
-  - keystone-interview-portal (:8090 PIN-protected LAN Web Portal + daily 15m/1h scheduler + retention pruner)
-  - keystone-interview-ctl    (headless CLI for daily/ad-hoc reports, participant copies, and room configuration)
+Architecture (Zero Duplicate Video Storage, Zero Extra Video/Audio Processes):
+  1. UniFi Protect NVR (DVR) handles all video recording.
+  2. Whenever Keystone produces a speech transcript or visual action/face detection for any camera,
+     sitecustomize.py passively writes an untruncated copy into state/interview/interview_room.sqlite3.
+  3. Every 15 minutes (:00, :15, :30, :45), active camera windows are summarized into `summaries_15m`.
+  4. Every 1 hour (:00), `summaries_1h` is synthesized directly from that hour's `summaries_15m` records
+     (zero duplicate raw-transcript re-processing).
+  5. Daily Management Reports (15-min & 1-hour views) and Ad-Hoc Time-Range / Participant Written Copies
+     (printable HTML/Save-as-PDF + Verbatim TXT + SRT + Markdown + JSON) assemble directly from those
+     hierarchical 15m & 1h summaries.
 """
 
 from __future__ import annotations
 
 import base64
 import contextlib
+from dataclasses import dataclass, field
 import datetime as dt
 from difflib import SequenceMatcher
 import hashlib
@@ -19,20 +26,17 @@ import html
 import json
 import logging
 import os
+from pathlib import Path
 import re
 import secrets
-import shutil
 import sqlite3
 import stat
-import subprocess
+from tempfile import NamedTemporaryFile
 import time
+from typing import Any, Callable
 import urllib.error
 import urllib.request
 import zipfile
-from dataclasses import dataclass, field
-from pathlib import Path
-from tempfile import NamedTemporaryFile, TemporaryDirectory
-from typing import Any, Callable
 
 LOG = logging.getLogger("keystone.interview")
 
@@ -40,13 +44,16 @@ KEYSTONE_UID = 10001
 KEYSTONE_GID = 10001
 PBKDF2_ITERATIONS = 200_000
 
+SLOT_15M_MS = 15 * 60_000
+SLOT_1H_MS = 60 * 60_000
+
 SUMMARY_LANGUAGES = ("bilingual", "en", "zh-HK")
-VALID_BUCKETS = (15, 60, 0)  # 0 = single unified session window
+VALID_BUCKETS = (15, 60, 0)  # 15 = 15-min summaries, 60 = 1-hour (from 15m), 0 = single ad-hoc window
 
 DEFAULT_CONSENT_NOTICE = (
-    "CONSENTED RECORDING NOTICE: All parties entering this interview room have agreed to audio and video "
-    "recording for official record and participant copy purposes. / "
-    "同意錄影錄音聲明：所有進入本會談室之人士均已同意進行錄影及錄音，以作正式紀錄及提供副本之用。"
+    "CONSENTED RECORDING NOTICE: All parties entering this interview room have agreed to recording "
+    "for official record and participant copy purposes (video retained on UniFi Protect DVR). / "
+    "同意錄影錄音聲明：所有進入本會談室之人士均已同意進行錄影及錄音，以作正式紀錄及提供副本之用（影像儲存於 UniFi Protect DVR）。"
 )
 
 _HALLUCINATION_PHRASES = frozenset({
@@ -54,6 +61,8 @@ _HALLUCINATION_PHRASES = frozenset({
     ".",
     "..",
     "...",
+    "(none)",
+    "speech: (none)",
     "[blank_audio]",
     "(blank audio)",
     "[silence]",
@@ -83,6 +92,18 @@ def now_ms() -> int:
     return int(time.time() * 1000)
 
 
+def floor_slot_ms(ts_ms: int, slot_ms: int) -> int:
+    """Align a timestamp down to a local-clock 15-minute or 1-hour boundary."""
+    d = dt.datetime.fromtimestamp(ts_ms / 1000.0).astimezone()
+    if slot_ms == SLOT_15M_MS:
+        aligned = d.replace(minute=(d.minute // 15) * 15, second=0, microsecond=0)
+    elif slot_ms == SLOT_1H_MS:
+        aligned = d.replace(minute=0, second=0, microsecond=0)
+    else:
+        return (int(ts_ms) // slot_ms) * slot_ms
+    return int(aligned.timestamp() * 1000)
+
+
 def ensure_shared_permissions(path: Path, *, is_dir: bool = False) -> None:
     """Keep state/interview files writable by both container uid 10001 and host services."""
     try:
@@ -102,7 +123,6 @@ class InterviewPaths:
     state_dir: Path
     interview_dir: Path
     db_path: Path
-    recordings_dir: Path
     reports_dir: Path
     appliance_state_path: Path = field(
         default_factory=lambda: Path(
@@ -111,8 +131,12 @@ class InterviewPaths:
     )
 
     def ensure_dirs(self) -> None:
-        for d in (self.interview_dir, self.recordings_dir, self.reports_dir,
-                  self.reports_dir / "daily", self.reports_dir / "adhoc"):
+        for d in (
+            self.interview_dir,
+            self.reports_dir,
+            self.reports_dir / "daily",
+            self.reports_dir / "adhoc",
+        ):
             d.mkdir(parents=True, exist_ok=True)
             ensure_shared_permissions(d, is_dir=True)
 
@@ -140,22 +164,18 @@ def resolve_interview_paths(
         st = ks / "state"
 
     iv = st / "interview"
-    # Store generated reports inside state/interview/reports so both container & host see identical paths,
-    # and optionally symlink/expose <keystone_dir>/reports on the host.
     rep = iv / "reports"
     return InterviewPaths(
         keystone_dir=ks,
         state_dir=st,
         interview_dir=iv,
         db_path=iv / "interview_room.sqlite3",
-        recordings_dir=iv / "recordings",
         reports_dir=rep,
     )
 
 
 def _normalize_speech_text(text: str) -> str:
-    collapsed = " ".join((text or "").strip().split())
-    return collapsed
+    return " ".join((text or "").strip().split())
 
 
 def is_meaningful_speech(text: str) -> bool:
@@ -181,7 +201,7 @@ def _texts_are_duplicate(a: str, b: str) -> bool:
 
 
 class InterviewStore:
-    """Thread-safe SQLite WAL store for Interview Room configurations, timelines, transcripts & reports."""
+    """Thread-safe SQLite WAL store for per-camera transcripts, actions, 15m summaries, 1h rollups & reports."""
 
     def __init__(self, paths: InterviewPaths) -> None:
         self.paths = paths
@@ -215,12 +235,10 @@ class InterviewStore:
                 CREATE TABLE IF NOT EXISTS interview_rooms (
                     camera_id TEXT PRIMARY KEY,
                     room_name TEXT NOT NULL,
-                    enabled INTEGER NOT NULL DEFAULT 0,
-                    continuous_record INTEGER NOT NULL DEFAULT 1,
-                    continuous_stt INTEGER NOT NULL DEFAULT 1,
+                    enabled INTEGER NOT NULL DEFAULT 1,
                     summary_lang TEXT NOT NULL DEFAULT 'bilingual',
                     consent_notice TEXT NOT NULL DEFAULT '',
-                    retention_days INTEGER NOT NULL DEFAULT 14,
+                    protect_camera_id TEXT NOT NULL DEFAULT '',
                     updated_ms INTEGER NOT NULL
                 );
 
@@ -250,7 +268,7 @@ class InterviewStore:
                     speaker_label TEXT NOT NULL DEFAULT '',
                     language TEXT NOT NULL DEFAULT '',
                     text TEXT NOT NULL,
-                    source TEXT NOT NULL DEFAULT 'continuous',
+                    source TEXT NOT NULL DEFAULT 'protect_stt',
                     event_id TEXT NOT NULL DEFAULT '',
                     confidence REAL NOT NULL DEFAULT 0.0
                 );
@@ -270,17 +288,42 @@ class InterviewStore:
                 CREATE INDEX IF NOT EXISTS idx_party_cam_window
                     ON party_aliases (camera_id, start_ms, end_ms);
 
-                CREATE TABLE IF NOT EXISTS recording_segments (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                CREATE TABLE IF NOT EXISTS summaries_15m (
                     camera_id TEXT NOT NULL,
-                    start_ms INTEGER NOT NULL,
-                    end_ms INTEGER NOT NULL,
-                    rel_path TEXT NOT NULL UNIQUE,
-                    size_bytes INTEGER NOT NULL DEFAULT 0,
-                    has_audio INTEGER NOT NULL DEFAULT 1
+                    slot_start_ms INTEGER NOT NULL,
+                    slot_end_ms INTEGER NOT NULL,
+                    summary_lang TEXT NOT NULL,
+                    room_name TEXT NOT NULL DEFAULT '',
+                    parties_json TEXT NOT NULL DEFAULT '[]',
+                    actions_summary TEXT NOT NULL DEFAULT '',
+                    topics_json TEXT NOT NULL DEFAULT '[]',
+                    action_events_json TEXT NOT NULL DEFAULT '[]',
+                    transcript_count INTEGER NOT NULL DEFAULT 0,
+                    event_count INTEGER NOT NULL DEFAULT 0,
+                    source_hash TEXT NOT NULL DEFAULT '',
+                    updated_ms INTEGER NOT NULL,
+                    PRIMARY KEY (camera_id, slot_start_ms, summary_lang)
                 );
-                CREATE INDEX IF NOT EXISTS idx_rec_cam_window
-                    ON recording_segments (camera_id, start_ms, end_ms);
+                CREATE INDEX IF NOT EXISTS idx_sum15_window
+                    ON summaries_15m (slot_start_ms, camera_id);
+
+                CREATE TABLE IF NOT EXISTS summaries_1h (
+                    camera_id TEXT NOT NULL,
+                    hour_start_ms INTEGER NOT NULL,
+                    hour_end_ms INTEGER NOT NULL,
+                    summary_lang TEXT NOT NULL,
+                    room_name TEXT NOT NULL DEFAULT '',
+                    parties_json TEXT NOT NULL DEFAULT '[]',
+                    actions_summary TEXT NOT NULL DEFAULT '',
+                    topics_json TEXT NOT NULL DEFAULT '[]',
+                    active_15m_slots INTEGER NOT NULL DEFAULT 0,
+                    transcript_count INTEGER NOT NULL DEFAULT 0,
+                    source_15m_hash TEXT NOT NULL DEFAULT '',
+                    updated_ms INTEGER NOT NULL,
+                    PRIMARY KEY (camera_id, hour_start_ms, summary_lang)
+                );
+                CREATE INDEX IF NOT EXISTS idx_sum1h_window
+                    ON summaries_1h (hour_start_ms, camera_id);
 
                 CREATE TABLE IF NOT EXISTS generated_reports (
                     report_id TEXT PRIMARY KEY,
@@ -301,7 +344,6 @@ class InterviewStore:
                     json_rel_path TEXT NOT NULL DEFAULT '',
                     srt_rel_path TEXT NOT NULL DEFAULT '',
                     txt_rel_path TEXT NOT NULL DEFAULT '',
-                    mp4_rel_path TEXT NOT NULL DEFAULT '',
                     zip_rel_path TEXT NOT NULL DEFAULT '',
                     created_ms INTEGER NOT NULL
                 );
@@ -309,12 +351,15 @@ class InterviewStore:
                     ON generated_reports (report_kind, report_date, created_ms DESC);
                 """
             )
+            # Add protect_camera_id column safely if upgrading an earlier schema
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(interview_rooms)").fetchall()}
+            if "protect_camera_id" not in cols:
+                conn.execute("ALTER TABLE interview_rooms ADD COLUMN protect_camera_id TEXT NOT NULL DEFAULT ''")
             defaults = {
                 "daily_report_time": "23:55",
                 "daily_auto_enabled": "1",
+                "rollup_auto_enabled": "1",
                 "default_summary_lang": "bilingual",
-                "default_retention_days": "14",
-                "min_free_disk_pct": "15",
                 "default_consent_notice": DEFAULT_CONSENT_NOTICE,
                 "portal_lan_enabled": "1",
             }
@@ -413,7 +458,7 @@ class InterviewStore:
         return False
 
     # ------------------------------------------------------------------
-    # Interview Room Configuration
+    # Camera / Room Labels & Daily-Report Inclusion
     # ------------------------------------------------------------------
 
     def list_rooms(self, *, enabled_only: bool = False) -> list[dict[str, Any]]:
@@ -428,8 +473,22 @@ class InterviewStore:
     def get_room(self, camera_id: str) -> dict[str, Any] | None:
         cid = normalize_camera_id(camera_id)
         with contextlib.closing(self._connect()) as conn:
-            row = conn.execute("SELECT * FROM interview_rooms WHERE camera_id = ?", (cid,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM interview_rooms WHERE camera_id = ? OR protect_camera_id = ? LIMIT 1",
+                (cid, cid),
+            ).fetchone()
         return dict(row) if row is not None else None
+
+    def resolve_canonical_camera_id(self, raw_id: str) -> str:
+        cid = normalize_camera_id(raw_id)
+        if not cid or cid == "UNKNOWN":
+            return cid
+        with contextlib.closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT camera_id FROM interview_rooms WHERE protect_camera_id = ? LIMIT 1",
+                (cid,),
+            ).fetchone()
+        return str(row["camera_id"]) if row is not None else cid
 
     def upsert_room(
         self,
@@ -437,50 +496,46 @@ class InterviewStore:
         *,
         room_name: str | None = None,
         enabled: bool | None = None,
-        continuous_record: bool | None = None,
-        continuous_stt: bool | None = None,
         summary_lang: str | None = None,
         consent_notice: str | None = None,
-        retention_days: int | None = None,
+        protect_camera_id: str | None = None,
     ) -> dict[str, Any]:
         cid = normalize_camera_id(camera_id)
         existing = self.get_room(cid) or {}
+        if existing.get("camera_id"):
+            cid = str(existing["camera_id"])
         st = self.get_settings()
-        eff_name = (room_name if room_name is not None else existing.get("room_name") or f"Room {cid}").strip() or f"Room {cid}"
-        eff_enabled = int(bool(enabled)) if enabled is not None else int(existing.get("enabled", 0))
-        eff_rec = int(bool(continuous_record)) if continuous_record is not None else int(existing.get("continuous_record", 1))
-        eff_stt = int(bool(continuous_stt)) if continuous_stt is not None else int(existing.get("continuous_stt", 1))
+        eff_name = (room_name if room_name is not None else existing.get("room_name") or f"Camera {cid}").strip() or f"Camera {cid}"
+        eff_enabled = int(bool(enabled)) if enabled is not None else int(existing.get("enabled", 1))
         lang = (summary_lang if summary_lang is not None else existing.get("summary_lang") or st.get("default_summary_lang") or "bilingual")
         if lang not in SUMMARY_LANGUAGES:
             lang = "bilingual"
         notice = consent_notice if consent_notice is not None else str(existing.get("consent_notice") or "")
-        ret = int(retention_days) if retention_days is not None else int(existing.get("retention_days") or st.get("default_retention_days") or 14)
-        ret = max(1, min(3650, ret))
+        pid = normalize_camera_id(protect_camera_id) if protect_camera_id else str(existing.get("protect_camera_id") or "")
+        if pid == "UNKNOWN":
+            pid = ""
         ts = now_ms()
         with contextlib.closing(self._connect()) as conn, conn:
             conn.execute(
                 """
                 INSERT INTO interview_rooms (
-                    camera_id, room_name, enabled, continuous_record, continuous_stt,
-                    summary_lang, consent_notice, retention_days, updated_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    camera_id, room_name, enabled, summary_lang, consent_notice, protect_camera_id, updated_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(camera_id) DO UPDATE SET
                     room_name = excluded.room_name,
                     enabled = excluded.enabled,
-                    continuous_record = excluded.continuous_record,
-                    continuous_stt = excluded.continuous_stt,
                     summary_lang = excluded.summary_lang,
                     consent_notice = excluded.consent_notice,
-                    retention_days = excluded.retention_days,
+                    protect_camera_id = CASE WHEN excluded.protect_camera_id != '' THEN excluded.protect_camera_id ELSE interview_rooms.protect_camera_id END,
                     updated_ms = excluded.updated_ms
                 """,
-                (cid, eff_name, eff_enabled, eff_rec, eff_stt, lang, notice, ret, ts),
+                (cid, eff_name, eff_enabled, lang, notice, pid, ts),
             )
         self._touch_db_perms()
         return self.get_room(cid) or {}
 
     # ------------------------------------------------------------------
-    # Timeline Actions, Transcripts, Party Aliases & Recording Segments
+    # Passive Per-Camera Transcript & Action Copy Storage
     # ------------------------------------------------------------------
 
     def add_timeline_event(
@@ -497,7 +552,7 @@ class InterviewStore:
         tags: list[str] | None = None,
         raw: dict[str, Any] | None = None,
     ) -> int:
-        cid = normalize_camera_id(camera_id)
+        cid = self.resolve_canonical_camera_id(camera_id)
         s_ms = int(start_ms)
         e_ms = max(s_ms, int(end_ms if end_ms is not None else s_ms))
         ev_id = (event_id or "").strip()
@@ -542,19 +597,18 @@ class InterviewStore:
                     json.dumps(raw or {}, ensure_ascii=False, default=str),
                 ),
             )
-            row_id = int(cur.lastrowid or 0)
-        return row_id
+            return int(cur.lastrowid or 0)
 
     def add_transcript_segments(
         self,
         camera_id: str,
         segments: list[dict[str, Any]],
         *,
-        source: str = "continuous",
+        source: str = "protect_stt",
         default_language: str = "",
         event_id: str = "",
     ) -> int:
-        cid = normalize_camera_id(camera_id)
+        cid = self.resolve_canonical_camera_id(camera_id)
         if not segments:
             return 0
         inserted = 0
@@ -562,6 +616,8 @@ class InterviewStore:
         with contextlib.closing(self._connect()) as conn, conn:
             for seg in segments:
                 txt = _normalize_speech_text(str(seg.get("text") or ""))
+                if txt.lower().startswith("speech:"):
+                    txt = _normalize_speech_text(txt[7:])
                 if not is_meaningful_speech(txt):
                     continue
                 s_ms = int(seg.get("start_ms") if "start_ms" in seg else seg.get("start") or 0)
@@ -592,6 +648,86 @@ class InterviewStore:
                 inserted += 1
         return inserted
 
+    def backfill_from_activity_db(self, activity_db_path: Path | None = None, *, limit: int = 5000) -> dict[str, int]:
+        """Import historical transcripts and captions/faces from Keystone's existing state/activity.sqlite3."""
+        act_path = activity_db_path or (self.paths.state_dir / "activity.sqlite3")
+        if not act_path.is_file():
+            return {"transcripts": 0, "events": 0}
+        tr_added = 0
+        ev_added = 0
+        try:
+            uri = f"file:{act_path}?mode=ro"
+            with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=10.0)) as aconn:
+                aconn.row_factory = sqlite3.Row
+                rows = aconn.execute(
+                    "SELECT timestamp, camera_id, kind, payload FROM activity "
+                    "WHERE kind IN ('stt', 'caption', 'face', 'package') "
+                    "ORDER BY timestamp DESC LIMIT ?",
+                    (int(limit),),
+                ).fetchall()
+        except sqlite3.Error as exc:
+            LOG.warning("Could not read activity.sqlite3 for backfill: %s", exc)
+            return {"transcripts": 0, "events": 0}
+
+        for r in reversed(rows):
+            raw_cid = str(r["camera_id"] or "").strip()
+            if not raw_cid:
+                continue
+            ts = int(r["timestamp"] or 0)
+            kind = str(r["kind"] or "")
+            try:
+                payload = json.loads(str(r["payload"] or "{}"))
+            except ValueError:
+                payload = {}
+            if not isinstance(payload, dict):
+                continue
+            ev_id = str(payload.get("eventId") or "").strip()
+            cam_name = str(payload.get("cameraName") or "").strip()
+
+            if kind == "stt":
+                txt = str(payload.get("transcript") or "").strip()
+                if not txt:
+                    desc = str(payload.get("description") or "").strip()
+                    if desc.lower().startswith("speech:"):
+                        txt = desc[7:].strip()
+                if is_meaningful_speech(txt):
+                    dur_ms = max(1500, int(float(payload.get("audioSeconds") or 3.0) * 1000))
+                    tr_added += self.add_transcript_segments(
+                        raw_cid,
+                        [{"start_ms": ts, "end_ms": ts + dur_ms, "text": txt}],
+                        source="activity_backfill",
+                        event_id=ev_id,
+                    )
+            elif kind in {"caption", "face", "package"}:
+                desc = str(payload.get("description") or "").strip()
+                idents = [
+                    str(i.get("name") or "").strip()
+                    for i in (payload.get("identities") or [])
+                    if isinstance(i, dict) and str(i.get("name") or "").strip()
+                ]
+                tags = [str(t) for t in (payload.get("tags") or []) if t]
+                mapped = "action_caption" if kind == "caption" else ("face_match" if kind == "face" else "package")
+                if desc or idents:
+                    before = ev_added
+                    row_id = self.add_timeline_event(
+                        camera_id=raw_cid,
+                        camera_name=cam_name,
+                        start_ms=ts,
+                        end_ms=ts,
+                        kind=mapped,
+                        event_id=ev_id,
+                        party_names=idents,
+                        tags=tags,
+                        summary_text=desc or f"Identified: {', '.join(idents)}",
+                    )
+                    if row_id > 0:
+                        ev_added = before + 1
+        return {"transcripts": tr_added, "events": ev_added}
+
+    # ------------------------------------------------------------------
+    # Party Aliases & Queries
+    # ------------------------------------------------------------------
+
     def add_party_alias(
         self,
         *,
@@ -602,7 +738,7 @@ class InterviewStore:
         face_or_tag: str = "",
         role_note: str = "",
     ) -> int:
-        cid = "*" if (camera_id or "").strip() == "*" else normalize_camera_id(camera_id)
+        cid = "*" if (camera_id or "").strip() == "*" else self.resolve_canonical_camera_id(camera_id)
         name = (display_name or "").strip()
         if not name:
             raise ValueError("display_name cannot be empty")
@@ -622,7 +758,7 @@ class InterviewStore:
     def list_party_aliases(self, camera_id: str | None = None) -> list[dict[str, Any]]:
         with contextlib.closing(self._connect()) as conn:
             if camera_id and camera_id != "ALL":
-                cid = normalize_camera_id(camera_id)
+                cid = self.resolve_canonical_camera_id(camera_id)
                 rows = conn.execute(
                     "SELECT * FROM party_aliases WHERE camera_id IN (?, '*') ORDER BY created_ms DESC LIMIT 200",
                     (cid,),
@@ -635,42 +771,13 @@ class InterviewStore:
         with contextlib.closing(self._connect()) as conn, conn:
             conn.execute("DELETE FROM party_aliases WHERE id = ?", (int(alias_id),))
 
-    def register_recording_segment(
-        self,
-        *,
-        camera_id: str,
-        start_ms: int,
-        end_ms: int,
-        file_path: Path,
-        has_audio: bool = True,
-    ) -> int:
-        cid = normalize_camera_id(camera_id)
-        resolved = file_path.resolve()
-        iv_root = self.paths.interview_dir.resolve()
-        rel = str(resolved.relative_to(iv_root))
-        sz = resolved.stat().st_size if resolved.is_file() else 0
-        ensure_shared_permissions(resolved, is_dir=False)
-        with contextlib.closing(self._connect()) as conn, conn:
-            cur = conn.execute(
-                """
-                INSERT INTO recording_segments (camera_id, start_ms, end_ms, rel_path, size_bytes, has_audio)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(rel_path) DO UPDATE SET
-                    end_ms = excluded.end_ms,
-                    size_bytes = excluded.size_bytes,
-                    has_audio = excluded.has_audio
-                """,
-                (cid, int(start_ms), max(int(start_ms), int(end_ms)), rel, int(sz), int(bool(has_audio))),
-            )
-            return int(cur.lastrowid or 0)
-
     def query_window(
         self,
         camera_id: str,
         start_ms: int,
         end_ms: int,
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-        cid = normalize_camera_id(camera_id)
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+        cid = self.resolve_canonical_camera_id(camera_id)
         s_ms, e_ms = int(start_ms), int(end_ms)
         with contextlib.closing(self._connect()) as conn:
             events = [
@@ -695,14 +802,134 @@ class InterviewStore:
                     (cid, s_ms, e_ms),
                 ).fetchall()
             ]
-            recordings = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT * FROM recording_segments WHERE camera_id = ? AND end_ms >= ? AND start_ms <= ? ORDER BY start_ms ASC",
-                    (cid, s_ms, e_ms),
-                ).fetchall()
-            ]
-        return events, transcripts, aliases, recordings
+        return events, transcripts, aliases
+
+    # ------------------------------------------------------------------
+    # Persistent 15-Minute Summaries & 1-Hour (from 15m) Rollups
+    # ------------------------------------------------------------------
+
+    def get_15m_summary(self, camera_id: str, slot_start_ms: int, summary_lang: str) -> dict[str, Any] | None:
+        cid = self.resolve_canonical_camera_id(camera_id)
+        with contextlib.closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT * FROM summaries_15m WHERE camera_id = ? AND slot_start_ms = ? AND summary_lang = ?",
+                (cid, int(slot_start_ms), summary_lang),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def save_15m_summary(self, rec: dict[str, Any]) -> None:
+        with contextlib.closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                INSERT INTO summaries_15m (
+                    camera_id, slot_start_ms, slot_end_ms, summary_lang, room_name,
+                    parties_json, actions_summary, topics_json, action_events_json,
+                    transcript_count, event_count, source_hash, updated_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(camera_id, slot_start_ms, summary_lang) DO UPDATE SET
+                    room_name = excluded.room_name,
+                    parties_json = excluded.parties_json,
+                    actions_summary = excluded.actions_summary,
+                    topics_json = excluded.topics_json,
+                    action_events_json = excluded.action_events_json,
+                    transcript_count = excluded.transcript_count,
+                    event_count = excluded.event_count,
+                    source_hash = excluded.source_hash,
+                    updated_ms = excluded.updated_ms
+                """,
+                (
+                    rec["camera_id"],
+                    int(rec["slot_start_ms"]),
+                    int(rec["slot_end_ms"]),
+                    rec["summary_lang"],
+                    rec.get("room_name", ""),
+                    json.dumps(rec.get("parties", []), ensure_ascii=False),
+                    rec.get("actions_summary", ""),
+                    json.dumps(rec.get("topics", []), ensure_ascii=False),
+                    json.dumps(rec.get("action_events", []), ensure_ascii=False),
+                    int(rec.get("transcript_count", 0)),
+                    int(rec.get("event_count", 0)),
+                    rec.get("source_hash", ""),
+                    int(rec.get("updated_ms") or now_ms()),
+                ),
+            )
+        self._touch_db_perms()
+
+    def list_15m_summaries(
+        self,
+        camera_id: str,
+        start_ms: int,
+        end_ms: int,
+        summary_lang: str,
+    ) -> list[dict[str, Any]]:
+        cid = self.resolve_canonical_camera_id(camera_id)
+        with contextlib.closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT * FROM summaries_15m "
+                "WHERE camera_id = ? AND summary_lang = ? AND slot_end_ms >= ? AND slot_start_ms <= ? "
+                "ORDER BY slot_start_ms ASC",
+                (cid, summary_lang, int(start_ms), int(end_ms)),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_1h_summary(self, camera_id: str, hour_start_ms: int, summary_lang: str) -> dict[str, Any] | None:
+        cid = self.resolve_canonical_camera_id(camera_id)
+        with contextlib.closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT * FROM summaries_1h WHERE camera_id = ? AND hour_start_ms = ? AND summary_lang = ?",
+                (cid, int(hour_start_ms), summary_lang),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def save_1h_summary(self, rec: dict[str, Any]) -> None:
+        with contextlib.closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                INSERT INTO summaries_1h (
+                    camera_id, hour_start_ms, hour_end_ms, summary_lang, room_name,
+                    parties_json, actions_summary, topics_json,
+                    active_15m_slots, transcript_count, source_15m_hash, updated_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(camera_id, hour_start_ms, summary_lang) DO UPDATE SET
+                    room_name = excluded.room_name,
+                    parties_json = excluded.parties_json,
+                    actions_summary = excluded.actions_summary,
+                    topics_json = excluded.topics_json,
+                    active_15m_slots = excluded.active_15m_slots,
+                    transcript_count = excluded.transcript_count,
+                    source_15m_hash = excluded.source_15m_hash,
+                    updated_ms = excluded.updated_ms
+                """,
+                (
+                    rec["camera_id"],
+                    int(rec["hour_start_ms"]),
+                    int(rec["hour_end_ms"]),
+                    rec["summary_lang"],
+                    rec.get("room_name", ""),
+                    json.dumps(rec.get("parties", []), ensure_ascii=False),
+                    rec.get("actions_summary", ""),
+                    json.dumps(rec.get("topics", []), ensure_ascii=False),
+                    int(rec.get("active_15m_slots", 0)),
+                    int(rec.get("transcript_count", 0)),
+                    rec.get("source_15m_hash", ""),
+                    int(rec.get("updated_ms") or now_ms()),
+                ),
+            )
+        self._touch_db_perms()
+
+    def active_cameras_in_window(self, start_ms: int, end_ms: int) -> list[str]:
+        with contextlib.closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT camera_id FROM transcript_segments WHERE end_ms >= ? AND start_ms <= ? "
+                "UNION "
+                "SELECT DISTINCT camera_id FROM timeline_events WHERE end_ms >= ? AND start_ms <= ?",
+                (int(start_ms), int(end_ms), int(start_ms), int(end_ms)),
+            ).fetchall()
+        return sorted({str(r["camera_id"]) for r in rows if r["camera_id"]})
+
+    # ------------------------------------------------------------------
+    # Generated Reports Registry
+    # ------------------------------------------------------------------
 
     def list_reports(self, *, kind: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
         with contextlib.closing(self._connect()) as conn:
@@ -732,8 +959,8 @@ class InterviewStore:
                     start_ms, end_ms, bucket_minutes, summary_lang, title,
                     parties_json, executive_summary, buckets_json,
                     html_rel_path, md_rel_path, json_rel_path,
-                    srt_rel_path, txt_rel_path, mp4_rel_path, zip_rel_path, created_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    srt_rel_path, txt_rel_path, zip_rel_path, created_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(report_id) DO UPDATE SET
                     title = excluded.title,
                     parties_json = excluded.parties_json,
@@ -744,7 +971,6 @@ class InterviewStore:
                     json_rel_path = excluded.json_rel_path,
                     srt_rel_path = excluded.srt_rel_path,
                     txt_rel_path = excluded.txt_rel_path,
-                    mp4_rel_path = excluded.mp4_rel_path,
                     zip_rel_path = excluded.zip_rel_path,
                     created_ms = excluded.created_ms
                 """,
@@ -767,57 +993,15 @@ class InterviewStore:
                     record.get("json_rel_path", ""),
                     record.get("srt_rel_path", ""),
                     record.get("txt_rel_path", ""),
-                    record.get("mp4_rel_path", ""),
                     record.get("zip_rel_path", ""),
                     int(record.get("created_ms") or now_ms()),
                 ),
             )
         self._touch_db_perms()
 
-    def enforce_retention(self) -> dict[str, int]:
-        """Prune expired recording segments by room retention_days and free-disk safety floor."""
-        st = self.get_settings()
-        default_days = max(1, int(st.get("default_retention_days") or 14))
-        min_free_pct = max(2, min(80, int(st.get("min_free_disk_pct") or 15)))
-        rooms = {r["camera_id"]: max(1, int(r.get("retention_days") or default_days)) for r in self.list_rooms()}
-        current_ms = now_ms()
-        pruned_age = 0
-        pruned_space = 0
-
-        with contextlib.closing(self._connect()) as conn, conn:
-            rows = conn.execute("SELECT id, camera_id, end_ms, rel_path FROM recording_segments ORDER BY start_ms ASC").fetchall()
-            kept: list[sqlite3.Row] = []
-            for r in rows:
-                days = rooms.get(str(r["camera_id"]), default_days)
-                cutoff_ms = current_ms - days * 86_400_000
-                fpath = self.paths.interview_dir / str(r["rel_path"])
-                if int(r["end_ms"]) < cutoff_ms or not fpath.is_file():
-                    with contextlib.suppress(OSError):
-                        fpath.unlink(missing_ok=True)
-                    conn.execute("DELETE FROM recording_segments WHERE id = ?", (int(r["id"]),))
-                    pruned_age += 1
-                else:
-                    kept.append(r)
-
-            for r in kept:
-                try:
-                    usage = shutil.disk_usage(self.paths.recordings_dir)
-                    free_pct = (usage.free * 100.0 / usage.total) if usage.total else 100.0
-                except OSError:
-                    break
-                if free_pct >= min_free_pct:
-                    break
-                fpath = self.paths.interview_dir / str(r["rel_path"])
-                with contextlib.suppress(OSError):
-                    fpath.unlink(missing_ok=True)
-                conn.execute("DELETE FROM recording_segments WHERE id = ?", (int(r["id"]),))
-                pruned_space += 1
-
-        return {"pruned_age": pruned_age, "pruned_space": pruned_space}
-
 
 # ---------------------------------------------------------------------------
-# Camera Discovery (Live Keystone Status + Stored Rooms)
+# Camera Discovery (Live Keystone Status + Cameras with Transcripts/Actions)
 # ---------------------------------------------------------------------------
 
 def discover_cameras(
@@ -827,20 +1011,37 @@ def discover_cameras(
     timeout: float = 2.5,
 ) -> list[dict[str, Any]]:
     by_id: dict[str, dict[str, Any]] = {}
+    default_lang = store.get_setting("default_summary_lang", "bilingual")
+
+    with contextlib.closing(store._connect()) as conn:
+        tr_counts = {
+            str(r["camera_id"]): int(r["cnt"])
+            for r in conn.execute("SELECT camera_id, COUNT(*) AS cnt FROM transcript_segments GROUP BY camera_id").fetchall()
+        }
+        ev_counts = {
+            str(r["camera_id"]): int(r["cnt"])
+            for r in conn.execute("SELECT camera_id, COUNT(*) AS cnt FROM timeline_events GROUP BY camera_id").fetchall()
+        }
+        seen_names = {
+            str(r["camera_id"]): str(r["camera_name"] or "")
+            for r in conn.execute(
+                "SELECT camera_id, MAX(camera_name) AS camera_name FROM timeline_events GROUP BY camera_id"
+            ).fetchall()
+        }
+
     for room in store.list_rooms():
         cid = room["camera_id"]
         by_id[cid] = {
             "camera_id": cid,
+            "protect_camera_id": str(room.get("protect_camera_id") or ""),
             "live_name": room["room_name"],
             "room_name": room["room_name"],
             "enabled": bool(room["enabled"]),
-            "continuous_record": bool(room["continuous_record"]),
-            "continuous_stt": bool(room["continuous_stt"]),
             "summary_lang": room["summary_lang"],
             "consent_notice": room["consent_notice"],
-            "retention_days": int(room["retention_days"]),
             "online": False,
-            "frames_analyzed": 0,
+            "transcript_count": tr_counts.get(cid, 0),
+            "event_count": ev_counts.get(cid, 0),
         }
 
     try:
@@ -852,7 +1053,7 @@ def discover_cameras(
         for cam in cams:
             if not isinstance(cam, dict):
                 continue
-            cid = normalize_camera_id(str(cam.get("deviceId") or cam.get("id") or ""))
+            cid = store.resolve_canonical_camera_id(str(cam.get("deviceId") or cam.get("id") or ""))
             if not cid or cid == "UNKNOWN":
                 continue
             live_name = (
@@ -865,52 +1066,59 @@ def discover_cameras(
             if cid in by_id:
                 by_id[cid]["live_name"] = live_name
                 by_id[cid]["online"] = online
-                by_id[cid]["frames_analyzed"] = frames
             else:
                 by_id[cid] = {
                     "camera_id": cid,
+                    "protect_camera_id": "",
                     "live_name": live_name,
                     "room_name": live_name,
-                    "enabled": False,
-                    "continuous_record": True,
-                    "continuous_stt": True,
-                    "summary_lang": store.get_setting("default_summary_lang", "bilingual"),
+                    "enabled": True,
+                    "summary_lang": default_lang,
                     "consent_notice": "",
-                    "retention_days": int(store.get_setting("default_retention_days", "14") or 14),
                     "online": online,
-                    "frames_analyzed": frames,
+                    "transcript_count": tr_counts.get(cid, 0),
+                    "event_count": ev_counts.get(cid, 0),
                 }
     except Exception:
         pass
 
-    with contextlib.closing(store._connect()) as conn:
-        seen_rows = conn.execute(
-            "SELECT DISTINCT camera_id, camera_name FROM timeline_events "
-            "UNION SELECT DISTINCT camera_id, '' AS camera_name FROM transcript_segments"
-        ).fetchall()
-    for r in seen_rows:
-        cid = normalize_camera_id(str(r["camera_id"] or ""))
+    for cid in sorted(set(tr_counts) | set(ev_counts)):
         if cid and cid != "UNKNOWN" and cid not in by_id:
-            nm = str(r["camera_name"] or "").strip() or f"Camera {cid}"
+            nm = seen_names.get(cid, "").strip() or f"Camera {cid}"
+            if nm.upper() == cid:
+                nm = f"Camera {cid}"
             by_id[cid] = {
                 "camera_id": cid,
+                "protect_camera_id": "",
                 "live_name": nm,
                 "room_name": nm,
-                "enabled": False,
-                "continuous_record": True,
-                "continuous_stt": True,
-                "summary_lang": store.get_setting("default_summary_lang", "bilingual"),
+                "enabled": True,
+                "summary_lang": default_lang,
                 "consent_notice": "",
-                "retention_days": int(store.get_setting("default_retention_days", "14") or 14),
-                "online": False,
-                "frames_analyzed": 0,
+                "online": True,
+                "transcript_count": tr_counts.get(cid, 0),
+                "event_count": ev_counts.get(cid, 0),
             }
 
-    return sorted(by_id.values(), key=lambda x: (not x["enabled"], not x["online"], x["room_name"], x["camera_id"]))
+    return sorted(
+        by_id.values(),
+        key=lambda x: (not x["enabled"], -int(x["transcript_count"]), -int(x["event_count"]), x["room_name"], x["camera_id"]),
+    )
+
+
+def lookup_room_name(store: InterviewStore, camera_id: str, cams_cache: list[dict[str, Any]] | None = None) -> str:
+    cid = store.resolve_canonical_camera_id(camera_id)
+    room = store.get_room(cid)
+    if room and room.get("room_name"):
+        return str(room["room_name"])
+    for c in (cams_cache or []):
+        if c["camera_id"] == cid:
+            return str(c["room_name"])
+    return f"Camera {cid}"
 
 
 # ---------------------------------------------------------------------------
-# Time Formatting, Bucketing & Local Ollama Qwen3.5 Topic Synthesizer
+# Time Helpers & Local Ollama Qwen3.5 Client
 # ---------------------------------------------------------------------------
 
 def _local_dt(ms: int) -> dt.datetime:
@@ -918,8 +1126,7 @@ def _local_dt(ms: int) -> dt.datetime:
 
 
 def fmt_clock(ms: int, *, with_seconds: bool = False) -> str:
-    d = _local_dt(ms)
-    return d.strftime("%H:%M:%S" if with_seconds else "%H:%M")
+    return _local_dt(ms).strftime("%H:%M:%S" if with_seconds else "%H:%M")
 
 
 def fmt_datetime(ms: int) -> str:
@@ -957,29 +1164,21 @@ def day_bounds_ms(date_str: str) -> tuple[int, int]:
     return start, end
 
 
-def build_time_buckets(start_ms: int, end_ms: int, bucket_minutes: int) -> list[tuple[int, int]]:
+def build_aligned_slots(start_ms: int, end_ms: int, slot_minutes: int) -> list[tuple[int, int]]:
     if end_ms <= start_ms:
         return [(start_ms, start_ms + 1000)]
-    if bucket_minutes <= 0:
+    if slot_minutes <= 0:
         return [(start_ms, end_ms)]
-    step_ms = bucket_minutes * 60_000
-    local_tz = dt.datetime.now().astimezone().tzinfo
-    d0 = _local_dt(start_ms)
-    aligned_minute = (d0.minute // bucket_minutes) * bucket_minutes if bucket_minutes < 60 else 0
-    cursor_dt = d0.replace(minute=aligned_minute, second=0, microsecond=0, tzinfo=local_tz)
-    cursor_ms = int(cursor_dt.timestamp() * 1000)
+    step_ms = slot_minutes * 60_000
+    cursor_ms = floor_slot_ms(start_ms, step_ms)
     out: list[tuple[int, int]] = []
-    while cursor_ms < end_ms:
-        b_start = max(start_ms, cursor_ms)
-        b_end = min(end_ms, cursor_ms + step_ms - 1)
-        if b_end >= b_start:
-            out.append((b_start, b_end))
+    while cursor_ms <= end_ms:
+        out.append((cursor_ms, cursor_ms + step_ms - 1))
         cursor_ms += step_ms
     return out
 
 
 def detect_ollama_settings(keystone_dir: Path) -> tuple[str, str]:
-    """Read Ollama base_url & model from Keystone config.yaml when available."""
     base_url = os.environ.get("KEYSTONE_INTERVIEW_OLLAMA_URL", "").strip() or "http://127.0.0.1:11434"
     model = os.environ.get("KEYSTONE_INTERVIEW_OLLAMA_MODEL", "").strip() or "qwen3.5:9b"
     cfg_path = keystone_dir / "config.yaml"
@@ -1039,10 +1238,9 @@ def default_ollama_chat(
             "num_predict": 800,
         },
     }
-    data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         f"{base_url.rstrip('/')}/api/chat",
-        data=data,
+        data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
@@ -1051,11 +1249,10 @@ def default_ollama_chat(
             body = json.loads(resp.read().decode("utf-8", errors="replace"))
         msg = (body.get("message") or {}).get("content")
         if isinstance(msg, str) and msg.strip():
-            # Strip any residual <think>...</think> blocks if an older Ollama version ignored think=False
             cleaned = re.sub(r"<think>.*?</think>", "", msg, flags=re.DOTALL).strip()
             return cleaned or None
     except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
-        LOG.debug("Ollama summary call unavailable (%s); using deterministic summary fallback", exc)
+        LOG.debug("Ollama summary call unavailable (%s); using deterministic fallback", exc)
     return None
 
 
@@ -1128,7 +1325,6 @@ def _resolve_parties_for_slot(
 
 
 def _deterministic_slot_summary(
-    parties: list[str],
     actions: list[str],
     transcripts: list[dict[str, Any]],
     summary_lang: str,
@@ -1136,7 +1332,7 @@ def _deterministic_slot_summary(
     if not transcripts and not actions:
         return ("No activity recorded.", [])
     action_summary = "; ".join(actions[:4]) if actions else (
-        "會議進行中" if summary_lang == "zh-HK"
+        "會談進行中" if summary_lang == "zh-HK"
         else "Active room session" if summary_lang == "en"
         else "Active room session / 會談進行中"
     )
@@ -1163,6 +1359,373 @@ def _deterministic_slot_summary(
     return action_summary, topics
 
 
+# ---------------------------------------------------------------------------
+# Hierarchical Tier 1 (15-Minute Summary) & Tier 2 (1-Hour from 15-Minute)
+# ---------------------------------------------------------------------------
+
+def ensure_15m_summary(
+    store: InterviewStore,
+    *,
+    camera_id: str,
+    slot_start_ms: int,
+    summary_lang: str,
+    room_name: str = "",
+    explicit_parties: list[str] | None = None,
+    force: bool = False,
+    llm_fn: Callable[..., str | None] | None = None,
+) -> dict[str, Any] | None:
+    """Compute (or return cached) 15-minute summary for one camera if the slot has transcripts or actions."""
+    cid = store.resolve_canonical_camera_id(camera_id)
+    aligned_start = floor_slot_ms(slot_start_ms, SLOT_15M_MS)
+    aligned_end = aligned_start + SLOT_15M_MS - 1
+    rname = room_name or lookup_room_name(store, cid)
+
+    events, transcripts, aliases = store.query_window(cid, aligned_start, aligned_end)
+    if not events and not transcripts:
+        return None
+
+    exp_parties = [p.strip() for p in (explicit_parties or []) if p and p.strip()]
+    parties = _resolve_parties_for_slot(events, aliases, exp_parties, aligned_start, aligned_end)
+
+    sig_payload = json.dumps({
+        "tr": [(int(t["id"]), int(t["start_ms"]), str(t["text"])) for t in transcripts],
+        "ev": [(int(e["id"]), int(e["start_ms"]), str(e["summary_text"])) for e in events],
+        "parties": parties,
+    }, ensure_ascii=False, sort_keys=True)
+    source_hash = hashlib.sha256(sig_payload.encode("utf-8")).hexdigest()[:24]
+
+    if not force and not exp_parties:
+        cached = store.get_15m_summary(cid, aligned_start, summary_lang)
+        if cached is not None and cached.get("source_hash") == source_hash:
+            return {
+                "camera_id": cid,
+                "room_name": rname,
+                "start_ms": aligned_start,
+                "end_ms": aligned_end,
+                "slot_label": f"{fmt_clock(aligned_start)} – {fmt_clock(aligned_end + 1)}",
+                "parties": json.loads(str(cached.get("parties_json") or "[]")),
+                "action_events": json.loads(str(cached.get("action_events_json") or "[]")),
+                "actions_summary": str(cached.get("actions_summary") or ""),
+                "topics": json.loads(str(cached.get("topics_json") or "[]")),
+                "transcript_count": len(transcripts),
+                "source_hash": source_hash,
+                "transcripts": _format_transcript_rows(transcripts),
+            }
+
+    action_lines: list[str] = []
+    for e in events:
+        stamp = fmt_clock(int(e["start_ms"]), with_seconds=True)
+        desc = str(e.get("summary_text") or e.get("kind") or "").strip()
+        if desc:
+            line = f"[{stamp}] {desc}"
+            if line not in action_lines:
+                action_lines.append(line)
+
+    actions_summary, topics = _deterministic_slot_summary(action_lines, transcripts, summary_lang)
+    chat_fn = llm_fn if llm_fn is not None else default_ollama_chat
+    base_url, model = detect_ollama_settings(store.paths.keystone_dir)
+
+    if transcripts:
+        sys_prompt = (
+            "You are an accurate, objective interview-room compliance & management analyst summarizing a 15-minute window. "
+            "NEVER invent dialogue, names, or topics not present in the observations and verbatim transcript below. "
+            "If the transcript is empty, explicitly state that no audible conversation was recorded. "
+            f"{_language_instruction(summary_lang)} "
+            'Respond ONLY with valid JSON matching: {"actions_summary": "...", "topics": ["...", "..."]}'
+        )
+        trans_lines = [
+            f"[{fmt_clock(int(t['start_ms']), with_seconds=True)}] "
+            f"{'(' + str(t['language']) + ') ' if t.get('language') else ''}"
+            f"{str(t['speaker_label']) + ': ' if t.get('speaker_label') else ''}{t['text']}"
+            for t in transcripts
+        ]
+        slot_prompt = (
+            f"Room: {rname} ({cid})\n"
+            f"15-Minute Window: {fmt_datetime(aligned_start)} to {fmt_datetime(aligned_end)}\n"
+            f"Parties Present: {', '.join(parties) if parties else 'None identified'}\n"
+            f"Observed Actions ({len(action_lines)}):\n"
+            + ("\n".join(action_lines[:30]) if action_lines else "(none)")
+            + f"\n\nVerbatim Transcript ({len(trans_lines)} segments):\n"
+            + ("\n".join(trans_lines)[:6000] if trans_lines else "(no audible speech recorded)")
+        )
+        parsed = _extract_json_object(
+            chat_fn(slot_prompt, system_prompt=sys_prompt, base_url=base_url, model=model)
+        )
+        if parsed:
+            if isinstance(parsed.get("actions_summary"), str) and parsed["actions_summary"].strip():
+                actions_summary = parsed["actions_summary"].strip()
+            if isinstance(parsed.get("topics"), list):
+                clean_t = [str(x).strip() for x in parsed["topics"] if str(x).strip()]
+                if clean_t:
+                    topics = clean_t
+
+    if not exp_parties:
+        store.save_15m_summary({
+            "camera_id": cid,
+            "slot_start_ms": aligned_start,
+            "slot_end_ms": aligned_end,
+            "summary_lang": summary_lang,
+            "room_name": rname,
+            "parties": parties,
+            "actions_summary": actions_summary,
+            "topics": topics,
+            "action_events": action_lines,
+            "transcript_count": len(transcripts),
+            "event_count": len(events),
+            "source_hash": source_hash,
+            "updated_ms": now_ms(),
+        })
+
+    return {
+        "camera_id": cid,
+        "room_name": rname,
+        "start_ms": aligned_start,
+        "end_ms": aligned_end,
+        "slot_label": f"{fmt_clock(aligned_start)} – {fmt_clock(aligned_end + 1)}",
+        "parties": parties,
+        "action_events": action_lines,
+        "actions_summary": actions_summary,
+        "topics": topics,
+        "transcript_count": len(transcripts),
+        "source_hash": source_hash,
+        "transcripts": _format_transcript_rows(transcripts),
+    }
+
+
+def ensure_1h_summary_from_15m(
+    store: InterviewStore,
+    *,
+    camera_id: str,
+    hour_start_ms: int,
+    summary_lang: str,
+    room_name: str = "",
+    explicit_parties: list[str] | None = None,
+    force: bool = False,
+    llm_fn: Callable[..., str | None] | None = None,
+) -> dict[str, Any] | None:
+    """Synthesize (or return cached) 1-hour summary DIRECTLY from that hour's four 15-minute summaries."""
+    cid = store.resolve_canonical_camera_id(camera_id)
+    h_start = floor_slot_ms(hour_start_ms, SLOT_1H_MS)
+    h_end = h_start + SLOT_1H_MS - 1
+    rname = room_name or lookup_room_name(store, cid)
+    exp_parties = [p.strip() for p in (explicit_parties or []) if p and p.strip()]
+
+    # Step 1: Ensure each of the four 15-minute sub-slots in this hour is up to date
+    sub_15m: list[dict[str, Any]] = []
+    for sub_idx in range(4):
+        s15_start = h_start + sub_idx * SLOT_15M_MS
+        res_15 = ensure_15m_summary(
+            store,
+            camera_id=cid,
+            slot_start_ms=s15_start,
+            summary_lang=summary_lang,
+            room_name=rname,
+            explicit_parties=exp_parties,
+            force=force,
+            llm_fn=llm_fn,
+        )
+        if res_15 is not None:
+            sub_15m.append(res_15)
+
+    if not sub_15m:
+        return None
+
+    combined_parties: list[str] = []
+    combined_actions: list[str] = []
+    combined_transcripts: list[dict[str, Any]] = []
+    combined_topics_fallback: list[str] = []
+    for s15 in sub_15m:
+        for p in s15["parties"]:
+            if p not in combined_parties:
+                combined_parties.append(p)
+        for act in s15["action_events"]:
+            if act not in combined_actions:
+                combined_actions.append(act)
+        combined_transcripts.extend(s15["transcripts"])
+        for top in s15["topics"]:
+            tagged = f"[{s15['slot_label']}] {top}"
+            if tagged not in combined_topics_fallback:
+                combined_topics_fallback.append(tagged)
+
+    hash_input = "|".join(f"{s['start_ms']}:{s['source_hash']}" for s in sub_15m)
+    source_15m_hash = hashlib.sha256(hash_input.encode("utf-8")).hexdigest()[:24]
+
+    if not force and not exp_parties:
+        cached_1h = store.get_1h_summary(cid, h_start, summary_lang)
+        if cached_1h is not None and cached_1h.get("source_15m_hash") == source_15m_hash:
+            return {
+                "camera_id": cid,
+                "room_name": rname,
+                "start_ms": h_start,
+                "end_ms": h_end,
+                "slot_label": f"{fmt_clock(h_start)} – {fmt_clock(h_end + 1)}",
+                "parties": json.loads(str(cached_1h.get("parties_json") or "[]")),
+                "action_events": combined_actions,
+                "actions_summary": str(cached_1h.get("actions_summary") or ""),
+                "topics": json.loads(str(cached_1h.get("topics_json") or "[]")),
+                "active_15m_slots": len(sub_15m),
+                "sub_15m_summaries": [
+                    {"slot_label": s["slot_label"], "actions_summary": s["actions_summary"], "topics": s["topics"]}
+                    for s in sub_15m
+                ],
+                "transcript_count": len(combined_transcripts),
+                "transcripts": combined_transcripts,
+            }
+
+    # Step 2: Synthesize the 1-Hour Summary ONLY from the 15-Minute Summaries (never re-reading raw transcripts!)
+    actions_summary = " | ".join(f"[{s['slot_label']}] {s['actions_summary']}" for s in sub_15m if s.get("actions_summary"))
+    topics = combined_topics_fallback
+
+    if len(sub_15m) == 1:
+        # Single active 15m slot inside the hour: inherit its already-synthesized summary directly (0 extra LLM calls!)
+        actions_summary = sub_15m[0]["actions_summary"]
+        topics = list(sub_15m[0]["topics"])
+    elif combined_transcripts:
+        chat_fn = llm_fn if llm_fn is not None else default_ollama_chat
+        base_url, model = detect_ollama_settings(store.paths.keystone_dir)
+        sys_prompt = (
+            "You synthesize a 1-Hour Management Summary strictly by rolling up the provided 15-Minute Summaries "
+            "from that hour. Merge repeated points, preserve who attended and what topics/decisions were discussed, "
+            "and NEVER invent facts outside the 15-minute summaries. "
+            f"{_language_instruction(summary_lang)} "
+            'Respond ONLY with valid JSON matching: {"actions_summary": "...", "topics": ["...", "..."]}'
+        )
+        blocks_text = "\n\n".join(
+            f"15-Min Slot [{s['slot_label']}]:\n"
+            f"  Parties: {', '.join(s['parties']) or 'None'}\n"
+            f"  Actions: {s['actions_summary']}\n"
+            f"  Topics: {'; '.join(s['topics'])}"
+            for s in sub_15m
+        )
+        prompt_1h = (
+            f"Room: {rname} ({cid})\n"
+            f"1-Hour Window: {fmt_datetime(h_start)} to {fmt_datetime(h_end)}\n"
+            f"Active 15-Minute Summaries ({len(sub_15m)}/4):\n{blocks_text}"
+        )
+        parsed = _extract_json_object(
+            chat_fn(prompt_1h, system_prompt=sys_prompt, base_url=base_url, model=model)
+        )
+        if parsed:
+            if isinstance(parsed.get("actions_summary"), str) and parsed["actions_summary"].strip():
+                actions_summary = parsed["actions_summary"].strip()
+            if isinstance(parsed.get("topics"), list):
+                clean_t = [str(x).strip() for x in parsed["topics"] if str(x).strip()]
+                if clean_t:
+                    topics = clean_t
+
+    if not exp_parties:
+        store.save_1h_summary({
+            "camera_id": cid,
+            "hour_start_ms": h_start,
+            "hour_end_ms": h_end,
+            "summary_lang": summary_lang,
+            "room_name": rname,
+            "parties": combined_parties,
+            "actions_summary": actions_summary,
+            "topics": topics,
+            "active_15m_slots": len(sub_15m),
+            "transcript_count": len(combined_transcripts),
+            "source_15m_hash": source_15m_hash,
+            "updated_ms": now_ms(),
+        })
+
+    return {
+        "camera_id": cid,
+        "room_name": rname,
+        "start_ms": h_start,
+        "end_ms": h_end,
+        "slot_label": f"{fmt_clock(h_start)} – {fmt_clock(h_end + 1)}",
+        "parties": combined_parties,
+        "action_events": combined_actions,
+        "actions_summary": actions_summary,
+        "topics": topics,
+        "active_15m_slots": len(sub_15m),
+        "sub_15m_summaries": [
+            {"slot_label": s["slot_label"], "actions_summary": s["actions_summary"], "topics": s["topics"]}
+            for s in sub_15m
+        ],
+        "transcript_count": len(combined_transcripts),
+        "transcripts": combined_transcripts,
+    }
+
+
+def _format_transcript_rows(transcripts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {
+            "start_ms": int(t["start_ms"]),
+            "end_ms": int(t["end_ms"]),
+            "clock": fmt_clock(int(t["start_ms"]), with_seconds=True),
+            "speaker": str(t.get("speaker_label") or ""),
+            "language": str(t.get("language") or ""),
+            "text": str(t["text"]),
+        }
+        for t in transcripts
+    ]
+
+
+def run_periodic_rollups(
+    store: InterviewStore,
+    *,
+    lookback_hours: int = 24,
+    up_to_ms: int | None = None,
+    summary_lang: str | None = None,
+    llm_fn: Callable[..., str | None] | None = None,
+) -> dict[str, int]:
+    """Process all completed 15-minute summaries and completed 1-hour (from 15m) summaries."""
+    cur_ms = int(up_to_ms if up_to_ms is not None else now_ms())
+    lang = summary_lang or store.get_setting("default_summary_lang", "bilingual")
+    if lang not in SUMMARY_LANGUAGES:
+        lang = "bilingual"
+
+    last_closed_15m_start = floor_slot_ms(cur_ms, SLOT_15M_MS) - SLOT_15M_MS
+    window_start = floor_slot_ms(cur_ms - max(1, lookback_hours) * SLOT_1H_MS, SLOT_1H_MS)
+    cams_info = discover_cameras(store)
+    active_cids = store.active_cameras_in_window(window_start, cur_ms)
+
+    built_15m = 0
+    built_1h = 0
+
+    for cid in active_cids:
+        rname = lookup_room_name(store, cid, cams_info)
+        room = store.get_room(cid)
+        cam_lang = (room or {}).get("summary_lang") or lang
+        if cam_lang not in SUMMARY_LANGUAGES:
+            cam_lang = lang
+
+        # 1. Summarize every completed 15-minute window that had activity
+        cursor_15 = window_start
+        while cursor_15 <= last_closed_15m_start:
+            res15 = ensure_15m_summary(
+                store,
+                camera_id=cid,
+                slot_start_ms=cursor_15,
+                summary_lang=cam_lang,
+                room_name=rname,
+                llm_fn=llm_fn,
+            )
+            if res15 is not None:
+                built_15m += 1
+            cursor_15 += SLOT_15M_MS
+
+        # 2. Summarize every completed 1-hour window directly from its 15-minute summaries
+        last_closed_1h_start = floor_slot_ms(cur_ms, SLOT_1H_MS) - SLOT_1H_MS
+        cursor_1h = window_start
+        while cursor_1h <= last_closed_1h_start:
+            res1h = ensure_1h_summary_from_15m(
+                store,
+                camera_id=cid,
+                hour_start_ms=cursor_1h,
+                summary_lang=cam_lang,
+                room_name=rname,
+                llm_fn=llm_fn,
+            )
+            if res1h is not None:
+                built_1h += 1
+            cursor_1h += SLOT_1H_MS
+
+    return {"cameras": len(active_cids), "slots_15m": built_15m, "slots_1h": built_1h}
+
+
 def synthesize_camera_buckets(
     store: InterviewStore,
     *,
@@ -1175,100 +1738,76 @@ def synthesize_camera_buckets(
     explicit_parties: list[str] | None = None,
     llm_fn: Callable[..., str | None] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str], str]:
-    """Build 15-min, 1-hour, or single-session buckets + executive summary for one camera."""
-    cid = normalize_camera_id(camera_id)
-    events, transcripts, aliases, _ = store.query_window(cid, start_ms, end_ms)
-    base_url, model = detect_ollama_settings(store.paths.keystone_dir)
-    chat_fn = llm_fn if llm_fn is not None else default_ollama_chat
+    """Assemble 15-min, 1-hour (built from 15m!), or single-session report buckets for one camera."""
+    cid = store.resolve_canonical_camera_id(camera_id)
     exp_parties = [p.strip() for p in (explicit_parties or []) if p and p.strip()]
-
-    raw_slots = build_time_buckets(start_ms, end_ms, bucket_minutes)
     buckets: list[dict[str, Any]] = []
     all_parties: list[str] = list(exp_parties)
 
-    sys_prompt = (
-        "You are an accurate, objective executive interview-room compliance & management analyst. "
-        "NEVER invent dialogue, names, or topics that do not appear in the provided observations and verbatim transcript. "
-        "If the transcript is empty, explicitly state that no audible conversation was recorded. "
-        f"{_language_instruction(summary_lang)} "
-        'Respond ONLY with valid JSON matching: {"actions_summary": "...", "topics": ["...", "..."]}'
-    )
+    if bucket_minutes == 15:
+        for s_start, _ in build_aligned_slots(start_ms, end_ms, 15):
+            b = ensure_15m_summary(
+                store,
+                camera_id=cid,
+                slot_start_ms=s_start,
+                summary_lang=summary_lang,
+                room_name=room_name,
+                explicit_parties=exp_parties,
+                llm_fn=llm_fn,
+            )
+            if b is not None:
+                buckets.append(b)
+    elif bucket_minutes == 60:
+        for h_start, _ in build_aligned_slots(start_ms, end_ms, 60):
+            b = ensure_1h_summary_from_15m(
+                store,
+                camera_id=cid,
+                hour_start_ms=h_start,
+                summary_lang=summary_lang,
+                room_name=room_name,
+                explicit_parties=exp_parties,
+                llm_fn=llm_fn,
+            )
+            if b is not None:
+                buckets.append(b)
+    else:
+        # bucket_minutes == 0 (Unified ad-hoc session rolled up from the overlapping 15-minute summaries!)
+        sub_15m: list[dict[str, Any]] = []
+        for s_start, _ in build_aligned_slots(start_ms, end_ms, 15):
+            b15 = ensure_15m_summary(
+                store,
+                camera_id=cid,
+                slot_start_ms=s_start,
+                summary_lang=summary_lang,
+                room_name=room_name,
+                explicit_parties=exp_parties,
+                llm_fn=llm_fn,
+            )
+            if b15 is not None:
+                sub_15m.append(b15)
+        if sub_15m:
+            events, transcripts, aliases = store.query_window(cid, start_ms, end_ms)
+            parties = _resolve_parties_for_slot(events, aliases, exp_parties, start_ms, end_ms)
+            actions = [a for s in sub_15m for a in s["action_events"]]
+            topics = [f"[{s['slot_label']}] {t}" for s in sub_15m for t in s["topics"]]
+            buckets.append({
+                "camera_id": cid,
+                "room_name": room_name,
+                "start_ms": start_ms,
+                "end_ms": end_ms,
+                "slot_label": f"{fmt_clock(start_ms)} – {fmt_clock(end_ms)}",
+                "parties": parties,
+                "action_events": actions,
+                "actions_summary": " | ".join(s["actions_summary"] for s in sub_15m if s.get("actions_summary")),
+                "topics": topics,
+                "transcript_count": len(transcripts),
+                "transcripts": _format_transcript_rows(transcripts),
+            })
 
-    for b_start, b_end in raw_slots:
-        b_events = [e for e in events if int(e["end_ms"]) >= b_start and int(e["start_ms"]) <= b_end]
-        b_trans = [t for t in transcripts if int(t["end_ms"]) >= b_start and int(t["start_ms"]) <= b_end]
-        if not b_events and not b_trans and bucket_minutes > 0:
-            continue  # Skip completely empty idle slots in daily/bucketed schedules
-
-        parties = _resolve_parties_for_slot(b_events, aliases, exp_parties, b_start, b_end)
-        for p in parties:
+    for b in buckets:
+        for p in b.get("parties") or []:
             if p not in all_parties:
                 all_parties.append(p)
-
-        action_lines: list[str] = []
-        for e in b_events:
-            stamp = fmt_clock(int(e["start_ms"]), with_seconds=True)
-            desc = str(e.get("summary_text") or e.get("kind") or "").strip()
-            if desc:
-                line = f"[{stamp}] {desc}"
-                if line not in action_lines:
-                    action_lines.append(line)
-
-        det_action, det_topics = _deterministic_slot_summary(parties, action_lines, b_trans, summary_lang)
-        actions_summary = det_action
-        topics = det_topics
-
-        if b_trans or len(action_lines) >= 2:
-            trans_lines = [
-                f"[{fmt_clock(int(t['start_ms']), with_seconds=True)}] "
-                f"{'(' + str(t['language']) + ') ' if t.get('language') else ''}"
-                f"{str(t['speaker_label']) + ': ' if t.get('speaker_label') else ''}{t['text']}"
-                for t in b_trans
-            ]
-            slot_prompt = (
-                f"Room: {room_name} ({cid})\n"
-                f"Window: {fmt_datetime(b_start)} to {fmt_datetime(b_end)}\n"
-                f"Parties Present: {', '.join(parties) if parties else 'None identified'}\n"
-                f"Visual / Physical Actions ({len(action_lines)}):\n"
-                + ("\n".join(action_lines[:30]) if action_lines else "(none)")
-                + f"\n\nVerbatim Transcript ({len(trans_lines)} segments):\n"
-                + ("\n".join(trans_lines)[:6000] if trans_lines else "(no audible speech recorded)")
-            )
-            parsed = _extract_json_object(
-                chat_fn(slot_prompt, system_prompt=sys_prompt, base_url=base_url, model=model)
-            )
-            if parsed:
-                if isinstance(parsed.get("actions_summary"), str) and parsed["actions_summary"].strip():
-                    actions_summary = parsed["actions_summary"].strip()
-                raw_topics = parsed.get("topics")
-                if isinstance(raw_topics, list):
-                    clean_t = [str(x).strip() for x in raw_topics if str(x).strip()]
-                    if clean_t:
-                        topics = clean_t
-
-        buckets.append({
-            "camera_id": cid,
-            "room_name": room_name,
-            "start_ms": b_start,
-            "end_ms": b_end,
-            "slot_label": f"{fmt_clock(b_start)} – {fmt_clock(b_end)}",
-            "parties": parties,
-            "action_events": action_lines,
-            "actions_summary": actions_summary,
-            "topics": topics,
-            "transcript_count": len(b_trans),
-            "transcripts": [
-                {
-                    "start_ms": int(t["start_ms"]),
-                    "end_ms": int(t["end_ms"]),
-                    "clock": fmt_clock(int(t["start_ms"]), with_seconds=True),
-                    "speaker": str(t.get("speaker_label") or ""),
-                    "language": str(t.get("language") or ""),
-                    "text": str(t["text"]),
-                }
-                for t in b_trans
-            ],
-        })
 
     if not buckets:
         if summary_lang == "zh-HK":
@@ -1282,26 +1821,39 @@ def synthesize_camera_buckets(
             )
         return [], all_parties, exec_sum
 
+    # Executive summary rolls up from the 1-hour summaries (built from 15m summaries)
+    hourly_for_exec: list[dict[str, Any]] = (
+        buckets if bucket_minutes == 60 else [
+            h for h_s, _ in build_aligned_slots(start_ms, end_ms, 60)
+            if (h := ensure_1h_summary_from_15m(
+                store, camera_id=cid, hour_start_ms=h_s, summary_lang=summary_lang,
+                room_name=room_name, explicit_parties=exp_parties, llm_fn=llm_fn
+            )) is not None
+        ]
+    )
+    rollup_source = hourly_for_exec or buckets
     total_segs = sum(int(b["transcript_count"]) for b in buckets)
     det_exec = (
         f"{room_name}: {len(buckets)} active slot(s), {total_segs} transcript segment(s). "
         f"Parties: {', '.join(all_parties) if all_parties else 'Unidentified'}. "
-        + " | ".join(f"[{b['slot_label']}] {'; '.join(b['topics'][:2])}" for b in buckets[:6])
+        + " | ".join(f"[{b['slot_label']}] {'; '.join(b['topics'][:2])}" for b in rollup_source[:6])
     )
+    chat_fn = llm_fn if llm_fn is not None else default_ollama_chat
+    base_url, model = detect_ollama_settings(store.paths.keystone_dir)
     exec_sys = (
-        "You write concise executive management summaries for consented interview rooms. "
+        "You write concise executive management summaries for consented interview rooms by rolling up the hourly summaries. "
         "State clearly: (1) which parties visited and during which time windows, "
-        "(2) main topics discussed and key decisions/outcomes, and (3) notable physical actions. "
-        "Stay 100% faithful to the slot summaries below. "
+        "(2) main topics discussed and key outcomes, and (3) notable physical actions. "
+        "Stay 100% faithful to the summaries below. "
         f"{_language_instruction(summary_lang)}"
     )
     rollup_input = "\n".join(
         f"- {b['slot_label']} | Parties: {', '.join(b['parties']) or 'N/A'} | "
         f"Actions: {b['actions_summary']} | Topics: {'; '.join(b['topics'])}"
-        for b in buckets
+        for b in rollup_source
     )
     llm_exec = chat_fn(
-        f"Room: {room_name} ({cid})\nPeriod: {fmt_datetime(start_ms)} to {fmt_datetime(end_ms)}\nSlots:\n{rollup_input[:6000]}",
+        f"Room: {room_name} ({cid})\nPeriod: {fmt_datetime(start_ms)} to {fmt_datetime(end_ms)}\nHourly Rollups:\n{rollup_input[:6000]}",
         system_prompt=exec_sys,
         base_url=base_url,
         model=model,
@@ -1311,7 +1863,7 @@ def synthesize_camera_buckets(
 
 
 # ---------------------------------------------------------------------------
-# SRT, Plain-Text Transcript, Printable HTML/PDF, Markdown & Lossless MP4
+# Exporters: SRT, Verbatim TXT, Markdown & Printable HTML / Save-as-PDF
 # ---------------------------------------------------------------------------
 
 def _fmt_srt_ts(offset_ms: int) -> str:
@@ -1377,10 +1929,11 @@ def render_transcript_txt(
 
 
 def render_report_markdown(report: dict[str, Any], *, consent_notice: str) -> str:
+    b_min = int(report["bucket_minutes"])
     gran = (
-        f"{report['bucket_minutes']}-Minute Slots"
-        if int(report["bucket_minutes"]) > 0
-        else "Unified Session Window"
+        "15-Minute Summaries" if b_min == 15
+        else "1-Hour Summaries (Rolled Up from 15-Minute Summaries)" if b_min == 60
+        else "Unified Session Window (Rolled Up from 15-Minute Summaries)"
     )
     lines = [
         f"# {report['title']}",
@@ -1406,10 +1959,10 @@ def render_report_markdown(report: dict[str, Any], *, consent_notice: str) -> st
         lines.append("- **Topics Discussed:**")
         for top in b.get("topics") or []:
             lines.append(f"  - {top}")
-        if b.get("action_events"):
-            lines.append("- **Observed Event Log:**")
-            for act in b["action_events"]:
-                lines.append(f"  - `{act}`")
+        if b.get("sub_15m_summaries"):
+            lines.append("- **Underlying 15-Minute Summaries:**")
+            for s15 in b["sub_15m_summaries"]:
+                lines.append(f"  - `{s15['slot_label']}`: {'; '.join(s15.get('topics') or [])}")
         if b.get("transcripts"):
             lines.append("")
             lines.append("#### Verbatim Transcript")
@@ -1429,8 +1982,9 @@ def render_report_html(
 ) -> str:
     esc = html.escape
     b_min = int(report["bucket_minutes"])
-    gran = "15-Minute Breakdown / 每15分鐘報告" if b_min == 15 else (
-        "1-Hour Breakdown / 每1小時報告" if b_min == 60 else "Session Record / 單次會談完整紀錄"
+    gran = "15-Minute Summary Breakdown / 每15分鐘摘要" if b_min == 15 else (
+        "1-Hour Rollup (from 15-Min Summaries) / 每1小時匯總（由15分鐘摘要合成）" if b_min == 60
+        else "Session Record / 單次會談完整紀錄"
     )
     parties = report.get("parties") or []
     buckets = report.get("buckets") or []
@@ -1442,6 +1996,14 @@ def render_report_html(
         p_badges = "".join(f'<span class="badge party">{esc(str(p))}</span>' for p in (b.get("parties") or [])) or '<span class="muted">—</span>'
         t_items = "".join(f"<li>{esc(str(t))}</li>" for t in (b.get("topics") or [])) or "<li>—</li>"
         a_items = "".join(f"<li><code>{esc(str(a))}</code></li>" for a in (b.get("action_events") or []))
+        sub15_html = ""
+        if b.get("sub_15m_summaries"):
+            s15_items = "".join(
+                f"<li><strong>{esc(str(s['slot_label']))}:</strong> {esc('; '.join(str(x) for x in (s.get('topics') or [])))}</li>"
+                for s in b["sub_15m_summaries"]
+            )
+            sub15_html = f'<div style="margin-bottom:10px"><h4>Source 15-Minute Summaries / 所屬15分鐘摘要明細</h4><ul>{s15_items}</ul></div>'
+
         tr_rows = "".join(
             f'<div class="tr-line"><span class="tr-ts">{esc(str(s["clock"]))}</span>'
             + (f'<span class="tr-lang">{esc(str(s["language"]))}</span>' if s.get("language") else "")
@@ -1464,6 +2026,7 @@ def render_report_html(
             f'<div class="slot-grid"><div><h4>Topics &amp; Key Points / 討論主題與重點</h4><ul>{t_items}</ul></div>'
             + (f'<div><h4>Observed Action Log / 現場動作時間軸</h4><ul class="act-list">{a_items}</ul></div>' if a_items else "")
             + "</div>"
+            + sub15_html
             + (
                 f'<details open class="tr-box"><summary>Verbatim Transcript / 逐字對話紀錄 ({int(b.get("transcript_count") or 0)} segments)</summary>'
                 f'<div class="tr-body">{tr_rows}</div></details>'
@@ -1478,7 +2041,7 @@ def render_report_html(
         sign_html = """
         <section class="sign-box">
           <h3>Participant Copy &amp; Recording Acknowledgement / 會談紀錄副本確認欄</h3>
-          <p class="muted">All attendees confirmed prior consent to audio/video recording upon entering the interview room. / 與會各方於進入會談室時均已知悉並同意錄影及錄音。</p>
+          <p class="muted">All attendees confirmed prior consent to recording upon entering the interview room (video retained on UniFi Protect DVR). / 與會各方於進入會談室時均已知悉並同意錄影及錄音（影像儲存於 UniFi Protect DVR）。</p>
           <div class="sign-grid">
             <div><div class="sign-line"></div><span>Party A Name &amp; Signature / 甲方簽署及日期</span></div>
             <div><div class="sign-line"></div><span>Party B Name &amp; Signature / 乙方簽署及日期</span></div>
@@ -1554,7 +2117,7 @@ def render_report_html(
 <body>
 <div class="page">
   <div class="toolbar no-print">
-    <span class="muted">{esc("Participant Official Copy / 與會者正式副本" if participant_copy else "Management Compliance Report / 管理層會談報告")}</span>
+    <span class="muted">{esc("Participant Official Transcript Copy / 與會者正式對話紀錄副本" if participant_copy else "Management Compliance Report / 管理層會談報告")}</span>
     <button class="btn" onclick="window.print()">Print / Save as PDF (列印 / 儲存 PDF)</button>
   </div>
   <div class="consent">{esc(consent_notice or DEFAULT_CONSENT_NOTICE)}</div>
@@ -1585,79 +2148,8 @@ def render_report_html(
 """
 
 
-def export_clip_mp4(
-    store: InterviewStore,
-    *,
-    camera_id: str,
-    start_ms: int,
-    end_ms: int,
-    output_mp4: Path,
-    srt_text: str = "",
-    ffmpeg_path: str = "ffmpeg",
-) -> tuple[bool, int, str]:
-    """Losslessly slice recorded 5-minute MP4 segments into a single faststart Participant Copy MP4."""
-    _, _, _, segs = store.query_window(camera_id, start_ms, end_ms)
-    valid_files: list[tuple[int, int, Path]] = []
-    for r in segs:
-        fp = store.paths.interview_dir / str(r["rel_path"])
-        if fp.is_file() and fp.stat().st_size > 0:
-            valid_files.append((int(r["start_ms"]), int(r["end_ms"]), fp))
-    if not valid_files:
-        return False, start_ms, "No recorded MP4 video segments exist on disk for this camera and time window."
-
-    clip_origin_ms = max(start_ms, valid_files[0][0])
-    seek_offset_s = max(0.0, (start_ms - valid_files[0][0]) / 1000.0)
-    duration_s = max(1.0, (min(end_ms, valid_files[-1][1]) - clip_origin_ms) / 1000.0)
-    output_mp4.parent.mkdir(parents=True, exist_ok=True)
-
-    with TemporaryDirectory(prefix="ks-clip-") as td:
-        tmp_dir = Path(td)
-        concat_file = tmp_dir / "concat.txt"
-        concat_lines = []
-        for _, _, fp in valid_files:
-            escaped = str(fp).replace("'", "'\\''")
-            concat_lines.append(f"file '{escaped}'")
-        concat_file.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
-
-        srt_file = tmp_dir / "subs.srt"
-        has_subs = bool(srt_text and srt_text.strip())
-        if has_subs:
-            srt_file.write_text(srt_text, encoding="utf-8")
-
-        def _run_ffmpeg(with_subs: bool) -> subprocess.CompletedProcess[str]:
-            cmd = [
-                ffmpeg_path, "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
-                "-f", "concat", "-safe", "0",
-            ]
-            if seek_offset_s > 0.25:
-                cmd += ["-ss", f"{seek_offset_s:.3f}"]
-            cmd += ["-i", str(concat_file)]
-            if with_subs:
-                cmd += ["-i", str(srt_file)]
-            cmd += ["-t", f"{duration_s:.3f}"]
-            if with_subs:
-                cmd += [
-                    "-map", "0:v:0", "-map", "0:a?", "-map", "1:0",
-                    "-c:v", "copy", "-c:a", "copy", "-c:s", "mov_text",
-                ]
-            else:
-                cmd += ["-map", "0:v:0", "-map", "0:a?", "-c:v", "copy", "-c:a", "copy"]
-            cmd += ["-movflags", "+faststart", str(output_mp4)]
-            return subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=False)
-
-        res = _run_ffmpeg(with_subs=has_subs)
-        if res.returncode != 0 and has_subs:
-            res = _run_ffmpeg(with_subs=False)
-        if res.returncode != 0 or not output_mp4.is_file() or output_mp4.stat().st_size == 0:
-            output_mp4.unlink(missing_ok=True)
-            return False, clip_origin_ms, (res.stderr or "ffmpeg concat copy failed").strip()
-
-    ensure_shared_permissions(output_mp4, is_dir=False)
-    return True, clip_origin_ms, ""
-
-
 # ---------------------------------------------------------------------------
-# High-Level Daily & Ad-Hoc Report Orchestrators
+# High-Level Daily & Ad-Hoc Report Orchestrators (Zero MP4 Duplication)
 # ---------------------------------------------------------------------------
 
 def _atomic_write(path: Path, content: str) -> None:
@@ -1680,7 +2172,7 @@ def generate_daily_report(
     summary_lang: str | None = None,
     llm_fn: Callable[..., str | None] | None = None,
 ) -> dict[str, Any]:
-    """Generate and persist a Daily Management Report (15-min or 1-hour breakdown) for one or all rooms."""
+    """Generate Daily Management Report (15-min summaries or 1-hour rollups built from 15-min summaries)."""
     if bucket_minutes not in (15, 60):
         raise ValueError("Daily report bucket_minutes must be 15 or 60")
     target_date = (date_str or dt.datetime.now().astimezone().strftime("%Y-%m-%d")).strip()
@@ -1691,16 +2183,16 @@ def generate_daily_report(
 
     cams = discover_cameras(store)
     if camera_id and camera_id.upper() != "ALL":
-        cid = normalize_camera_id(camera_id)
+        cid = store.resolve_canonical_camera_id(camera_id)
         room = store.get_room(cid)
-        rname = room["room_name"] if room else next((c["room_name"] for c in cams if c["camera_id"] == cid), f"Room {cid}")
+        rname = lookup_room_name(store, cid, cams)
         selected = [(cid, rname, (room or {}).get("consent_notice") or "")]
         scope_id, scope_name = cid, rname
     else:
-        enabled_rooms = [c for c in cams if c["enabled"]]
-        pool = enabled_rooms if enabled_rooms else cams
+        enabled_cams = [c for c in cams if c["enabled"]]
+        pool = enabled_cams if enabled_cams else cams
         selected = [(c["camera_id"], c["room_name"], c.get("consent_notice") or "") for c in pool]
-        scope_id, scope_name = "ALL", "All Interview Rooms / 全部會談室"
+        scope_id, scope_name = "ALL", "All Cameras / 全部鏡頭"
 
     combined_buckets: list[dict[str, Any]] = []
     combined_parties: list[str] = []
@@ -1728,20 +2220,18 @@ def generate_daily_report(
             exec_parts.append(f"[{rname}] {exec_sum}")
 
     combined_buckets.sort(key=lambda b: (int(b["start_ms"]), str(b["room_name"])))
-    if not exec_parts:
-        exec_summary = (
-            f"No active interview sessions recorded across {len(selected)} room(s) on {target_date}. / "
-            f"{target_date} 全日未錄得會談活動。"
-        )
-    else:
-        exec_summary = "\n\n".join(exec_parts)
+    exec_summary = (
+        "\n\n".join(exec_parts)
+        if exec_parts
+        else f"No active interview sessions or transcripts recorded across {len(selected)} camera(s) on {target_date}. / {target_date} 全日未錄得會談對話活動。"
+    )
 
     report_id = f"daily-{target_date}-{safe_slug(scope_id.lower())}-{bucket_minutes}m"
     out_dir = store.paths.reports_dir / "daily" / target_date
     out_dir.mkdir(parents=True, exist_ok=True)
     ensure_shared_permissions(out_dir, is_dir=True)
 
-    title = f"Daily Interview Room Management Report ({target_date} · {bucket_minutes}-Min) — {scope_name}"
+    title = f"Daily Interview & Transcript Report ({target_date} · {bucket_minutes}-Min) — {scope_name}"
     record: dict[str, Any] = {
         "report_id": report_id,
         "report_kind": "daily",
@@ -1784,23 +2274,17 @@ def generate_adhoc_report(
     summary_lang: str | None = None,
     title: str = "",
     explicit_parties: list[str] | None = None,
-    include_participant_mp4: bool = True,
-    ffmpeg_path: str = "ffmpeg",
     llm_fn: Callable[..., str | None] | None = None,
 ) -> dict[str, Any]:
-    """Generate an Ad-Hoc Time-Range Report + Printable Participant Copy HTML/SRT/TXT (+ MP4 & ZIP)."""
+    """Generate Ad-Hoc Time-Range Report + Printable Participant Transcript Copy (HTML/PDF + TXT + SRT + ZIP)."""
     if end_ms <= start_ms:
         raise ValueError("End time must be after start time")
     if bucket_minutes not in VALID_BUCKETS:
         raise ValueError("bucket_minutes must be 15, 60, or 0 (single session)")
-    cid = normalize_camera_id(camera_id)
+    cid = store.resolve_canonical_camera_id(camera_id)
     room = store.get_room(cid)
     cams = discover_cameras(store)
-    rname = (
-        room["room_name"]
-        if room
-        else next((c["room_name"] for c in cams if c["camera_id"] == cid), f"Room {cid}")
-    )
+    rname = lookup_room_name(store, cid, cams)
     lang = summary_lang or (room or {}).get("summary_lang") or store.get_setting("default_summary_lang", "bilingual")
     if lang not in SUMMARY_LANGUAGES:
         lang = "bilingual"
@@ -1824,7 +2308,7 @@ def generate_adhoc_report(
     out_dir.mkdir(parents=True, exist_ok=True)
     ensure_shared_permissions(out_dir, is_dir=True)
 
-    eff_title = (title or "").strip() or f"Interview Record — {rname} ({_local_dt(start_ms).strftime('%Y-%m-%d %H:%M')}–{fmt_clock(end_ms)})"
+    eff_title = (title or "").strip() or f"Interview Transcript & Action Record — {rname} ({_local_dt(start_ms).strftime('%Y-%m-%d %H:%M')}–{fmt_clock(end_ms)})"
     record: dict[str, Any] = {
         "report_id": report_id,
         "report_kind": "adhoc",
@@ -1842,14 +2326,13 @@ def generate_adhoc_report(
         "created_ms": now_ms(),
     }
 
-    _, all_trans, _, _ = store.query_window(cid, start_ms, end_ms)
+    _, all_trans, _ = store.query_window(cid, start_ms, end_ms)
     html_p = out_dir / "Interview-Record.html"
     md_p = out_dir / "Interview-Record.md"
     json_p = out_dir / "Interview-Record.json"
     txt_p = out_dir / "Transcript.txt"
     srt_p = out_dir / "Subtitles.srt"
-    mp4_p = out_dir / "Interview-Recording.mp4"
-    zip_p = out_dir / f"Participant-Copy-{stamp_slug}.zip"
+    zip_p = out_dir / f"Participant-Transcript-Copy-{stamp_slug}.zip"
 
     _atomic_write(html_p, render_report_html(record, consent_notice=notice_text, participant_copy=True))
     _atomic_write(md_p, render_report_markdown(record, consent_notice=notice_text))
@@ -1865,26 +2348,7 @@ def generate_adhoc_report(
             buckets=buckets,
         ),
     )
-
-    clip_origin = start_ms
-    mp4_ok = False
-    mp4_note = ""
-    if include_participant_mp4:
-        prelim_srt = render_srt(all_trans, clip_origin_ms=start_ms)
-        mp4_ok, clip_origin, mp4_note = export_clip_mp4(
-            store,
-            camera_id=cid,
-            start_ms=start_ms,
-            end_ms=end_ms,
-            output_mp4=mp4_p,
-            srt_text=prelim_srt,
-            ffmpeg_path=ffmpeg_path,
-        )
-
-    final_srt = render_srt(all_trans, clip_origin_ms=clip_origin)
-    _atomic_write(srt_p, final_srt)
-    record["mp4_available"] = mp4_ok
-    record["mp4_note"] = mp4_note
+    _atomic_write(srt_p, render_srt(all_trans, clip_origin_ms=start_ms))
     _atomic_write(json_p, json.dumps(record, indent=2, ensure_ascii=False) + "\n")
 
     with zipfile.ZipFile(zip_p, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -1892,9 +2356,6 @@ def generate_adhoc_report(
         zf.write(txt_p, arcname="Transcript.txt")
         zf.write(srt_p, arcname="Subtitles.srt")
         zf.write(md_p, arcname="Interview-Record.md")
-        if mp4_ok and mp4_p.is_file():
-            # MP4 is already H.264/AAC compressed; store without re-deflating for instant packaging
-            zf.write(mp4_p, arcname="Interview-Recording.mp4", compress_type=zipfile.ZIP_STORED)
     ensure_shared_permissions(zip_p, is_dir=False)
 
     iv_root = store.paths.interview_dir.resolve()
@@ -1903,7 +2364,6 @@ def generate_adhoc_report(
     record["json_rel_path"] = str(json_p.resolve().relative_to(iv_root))
     record["txt_rel_path"] = str(txt_p.resolve().relative_to(iv_root))
     record["srt_rel_path"] = str(srt_p.resolve().relative_to(iv_root))
-    record["mp4_rel_path"] = str(mp4_p.resolve().relative_to(iv_root)) if mp4_ok else ""
     record["zip_rel_path"] = str(zip_p.resolve().relative_to(iv_root))
     store.save_report(record)
     return record

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Consented Interview Room LAN Web Portal (:8090), Daily 15m/1h Report Scheduler & Participant Copy Server.
+"""Consented Interview Room LAN Web Portal (:8090) & Hierarchical 15m -> 1h Summary Scheduler.
 
-Zero third-party dependencies (Python 3.11+ stdlib ThreadingHTTPServer + SQLite WAL + FFmpeg).
+Video remains on the UniFi Protect DVR (zero duplicate MP4 storage on this server).
+Every 15 minutes active camera transcripts/actions are summarized into `summaries_15m`,
+and every hour `summaries_1h` is synthesized directly from that hour's 15-minute summaries.
 """
 
 from __future__ import annotations
@@ -20,7 +22,6 @@ import os
 from pathlib import Path
 import re
 import secrets
-import shutil
 import sys
 import threading
 import time
@@ -50,8 +51,8 @@ class SessionManager:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._sessions: dict[str, tuple[float, str]] = {}  # token -> (expires_mono, csrf)
-        self._failures: dict[str, tuple[int, float]] = {}  # client_ip -> (count, locked_until_mono)
+        self._sessions: dict[str, tuple[float, str]] = {}
+        self._failures: dict[str, tuple[int, float]] = {}
 
     def check_lockout(self, client_ip: str) -> int:
         now = time.monotonic()
@@ -84,8 +85,7 @@ class SessionManager:
         csrf = secrets.token_urlsafe(24)
         with self._lock:
             now = time.monotonic()
-            expired = [k for k, (exp, _) in self._sessions.items() if exp <= now]
-            for k in expired:
+            for k in [k for k, (exp, _) in self._sessions.items() if exp <= now]:
                 self._sessions.pop(k, None)
             self._sessions[tok] = (now + SESSION_TTL_SECONDS, csrf)
         return tok, csrf
@@ -125,10 +125,10 @@ def _portal_shell_html(
     nav_html = ""
     if authenticated:
         tabs = [
-            ("daily", "/daily", "Daily Reports (15m / 1h) · 每日管理報告"),
-            ("adhoc", "/adhoc", "Ad-Hoc & Participant Copy · 自訂時段及副本"),
-            ("live", "/live", "Live Feed & Parties · 即時紀錄與訪客"),
-            ("settings", "/settings", "Rooms & Settings · 會談室設定"),
+            ("daily", "/daily", "Daily Reports (15m → 1h) · 每日管理報告"),
+            ("adhoc", "/adhoc", "Ad-Hoc & Transcript Copy · 自訂時段及副本"),
+            ("live", "/live", "Live Transcripts & Parties · 即時對話與訪客"),
+            ("settings", "/settings", "Cameras & Schedule · 鏡頭與排程設定"),
         ]
         links = "".join(
             f'<a class="nav-link{" active" if key == active_nav else ""}" href="{href}">{esc(label)}</a>'
@@ -136,7 +136,7 @@ def _portal_shell_html(
         )
         nav_html = f"""
         <nav class="topbar">
-          <div class="brand">Keystone Interview Room Portal <span>會談室錄影與報告系統</span></div>
+          <div class="brand">Keystone Transcript &amp; Action Report Portal <span>每15分鐘摘要 → 每小時匯總報告系統</span></div>
           <div class="nav-links">{links}</div>
           <form method="post" action="/logout" style="margin:0">
             <input type="hidden" name="csrf_token" value="{esc(csrf_token)}"/>
@@ -156,7 +156,7 @@ def _portal_shell_html(
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
-<title>{esc(title)} — Keystone Interview Room Portal</title>
+<title>{esc(title)} — Keystone Report Portal</title>
 <style>
   :root {{
     --bg: #f1f5f9; --card: #ffffff; --ink: #0f172a; --muted: #475569;
@@ -235,12 +235,10 @@ class InterviewPortalApp:
         store: iv_lib.InterviewStore,
         *,
         llm_fn: Callable[..., str | None] | None = None,
-        ffmpeg_path: str = "ffmpeg",
     ) -> None:
         self.store = store
         self.sessions = SessionManager()
         self.llm_fn = llm_fn
-        self.ffmpeg_path = ffmpeg_path
         self._stop_event = threading.Event()
         self._scheduler_thread: threading.Thread | None = None
 
@@ -249,7 +247,7 @@ class InterviewPortalApp:
             return
         self._scheduler_thread = threading.Thread(
             target=self._scheduler_loop,
-            name="interview-daily-scheduler",
+            name="interview-15m-1h-scheduler",
             daemon=True,
         )
         self._scheduler_thread.start()
@@ -261,35 +259,55 @@ class InterviewPortalApp:
             self._scheduler_thread = None
 
     def _scheduler_loop(self) -> None:
-        last_prune_mono = 0.0
+        # One-time initial sync from Keystone's activity.sqlite3 if transcript DB is brand new
+        try:
+            with contextlib.closing(self.store._connect()) as conn:
+                cnt = int(conn.execute("SELECT COUNT(*) FROM transcript_segments").fetchone()[0])
+            if cnt == 0:
+                imported = self.store.backfill_from_activity_db()
+                if imported["transcripts"] or imported["events"]:
+                    LOG.info("Initial backfill imported %d transcripts and %d events from activity.sqlite3",
+                             imported["transcripts"], imported["events"])
+        except Exception as exc:
+            LOG.debug("Initial activity backfill skipped: %s", exc)
+
+        last_checked_15m_slot = -1
         while not self._stop_event.wait(30.0):
             try:
-                now_mono = time.monotonic()
-                if now_mono - last_prune_mono >= 3600.0:
-                    self.store.enforce_retention()
-                    last_prune_mono = now_mono
-
                 st = self.store.get_settings()
+                cur_ms = iv_lib.now_ms()
+                cur_15m_boundary = iv_lib.floor_slot_ms(cur_ms, iv_lib.SLOT_15M_MS)
+
+                # 1. Every 15-minute boundary (:00, :15, :30, :45): compute 15-min summaries,
+                #    and at every :00 hour boundary roll up the 1-hour summary from those 15-min summaries!
+                if st.get("rollup_auto_enabled", "1") == "1" and cur_15m_boundary != last_checked_15m_slot:
+                    stats = iv_lib.run_periodic_rollups(self.store, lookback_hours=6, up_to_ms=cur_ms, llm_fn=self.llm_fn)
+                    last_checked_15m_slot = cur_15m_boundary
+                    if stats["slots_15m"] or stats["slots_1h"]:
+                        LOG.info("Periodic summary rollup active: %d x 15m slots, %d x 1h rollups",
+                                 stats["slots_15m"], stats["slots_1h"])
+
+                # 2. Daily report assembly at configured daily_report_time (default 23:55)
                 if st.get("daily_auto_enabled", "1") != "1":
                     continue
                 target_hhmm = st.get("daily_report_time", "23:55").strip() or "23:55"
                 now_local = dt.datetime.now().astimezone()
                 today = now_local.strftime("%Y-%m-%d")
-                cur_hhmm = now_local.strftime("%H:%M")
-                if cur_hhmm >= target_hhmm and st.get("last_daily_run_date") != today:
-                    LOG.info("Running scheduled daily 15-min & 1-hour interview room reports for %s", today)
+                if now_local.strftime("%H:%M") >= target_hhmm and st.get("last_daily_run_date") != today:
+                    LOG.info("Generating scheduled daily 15-min & 1-hour management reports for %s", today)
                     for bucket in (60, 15):
                         iv_lib.generate_daily_report(
                             self.store, date_str=today, bucket_minutes=bucket, camera_id="ALL", llm_fn=self.llm_fn
                         )
-                        for room in self.store.list_rooms(enabled_only=True):
-                            iv_lib.generate_daily_report(
-                                self.store,
-                                date_str=today,
-                                bucket_minutes=bucket,
-                                camera_id=str(room["camera_id"]),
-                                llm_fn=self.llm_fn,
-                            )
+                        for cam in iv_lib.discover_cameras(self.store):
+                            if cam["enabled"] and (cam["transcript_count"] > 0 or cam["event_count"] > 0):
+                                iv_lib.generate_daily_report(
+                                    self.store,
+                                    date_str=today,
+                                    bucket_minutes=bucket,
+                                    camera_id=str(cam["camera_id"]),
+                                    llm_fn=self.llm_fn,
+                                )
                     self.store.set_settings({"last_daily_run_date": today})
             except Exception as exc:
                 LOG.warning("Interview scheduler tick error: %s", exc)
@@ -429,12 +447,15 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
             err = qs.get("err", "")
 
             if route == "/api/health":
-                rooms = portal.store.list_rooms(enabled_only=True)
+                with contextlib.closing(portal.store._connect()) as conn:
+                    s15 = int(conn.execute("SELECT COUNT(*) FROM summaries_15m").fetchone()[0])
+                    s1h = int(conn.execute("SELECT COUNT(*) FROM summaries_1h").fetchone()[0])
                 self._send_json(200, {
                     "ok": True,
                     "service": "keystone-interview-portal",
                     "pinConfigured": portal.store.has_portal_secret(),
-                    "enabledRooms": len(rooms),
+                    "summaries15m": s15,
+                    "summaries1h": s1h,
                 })
                 return
 
@@ -445,7 +466,7 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                 body = """
                 <div class="card login-box">
                   <h2>First-Time Security Setup · 設定管理密碼 / PIN</h2>
-                  <p class="muted">Set a 4–64 character PIN or password to protect Interview Room transcripts, management reports, and video recordings on your LAN.</p>
+                  <p class="muted">Set a 4–64 character PIN or password to protect camera transcripts and management reports on your LAN.</p>
                   <form method="post" action="/setup-pin">
                     <div class="field" style="margin-bottom:12px">
                       <label>New Portal PIN / Password (4–64 chars)</label>
@@ -475,8 +496,8 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                 lock_err = f"Too many failed attempts. Please wait {wait_s}s." if wait_s else err
                 body = """
                 <div class="card login-box">
-                  <h2>Interview Room Portal Login · 會談室管理登入</h2>
-                  <p class="muted">Enter your Interview Portal password or Appliance Admin PIN.</p>
+                  <h2>Transcript &amp; Action Report Login · 報告系統登入</h2>
+                  <p class="muted">Enter your Portal password or Appliance Admin PIN.</p>
                   <form method="post" action="/login">
                     <div class="field" style="margin-bottom:16px">
                       <label>PIN / Password · 管理密碼</label>
@@ -508,7 +529,7 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                 self._render_settings(csrf, msg, err)
                 return
 
-            m_rep = re.match(r"^/report/([A-Za-z0-9_.-]+)/(view|download/(html|md|json|srt|txt|mp4|zip))$", route)
+            m_rep = re.match(r"^/report/([A-Za-z0-9_.-]+)/(view|download/(html|md|json|srt|txt|zip))$", route)
             if m_rep:
                 rep_id, action, fmt = m_rep.group(1), m_rep.group(2), m_rep.group(3)
                 rep = portal.store.get_report(rep_id)
@@ -526,12 +547,11 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                     "json": "json_rel_path",
                     "srt": "srt_rel_path",
                     "txt": "txt_rel_path",
-                    "mp4": "mp4_rel_path",
                     "zip": "zip_rel_path",
                 }
                 rel = str(rep.get(col_map[fmt]) or "")
                 if not rel:
-                    self._send_html(404, f"<h1>404 {esc(fmt.upper())} artifact not available for this report</h1>")
+                    self._send_html(404, f"<h1>404 {esc(fmt.upper())} artifact not available</h1>")
                     return
                 fp = iv_root / rel
                 self._serve_file_download(fp, inline=False, download_name=f"{rep_id}.{fmt}" if fmt != "zip" else fp.name)
@@ -551,11 +571,11 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
             report_id = f"daily-{date_str}-{scope_slug}-{bucket}m"
             rep = portal.store.get_report(report_id)
 
-            cam_opts = ['<option value="ALL">All Interview Rooms / 全部會談室</option>']
+            cam_opts = ['<option value="ALL">All Cameras / 全部鏡頭</option>']
             for c in cams:
                 sel = " selected" if c["camera_id"] == cam_filter.upper() else ""
-                badge = " [Interview Room]" if c["enabled"] else ""
-                cam_opts.append(f'<option value="{esc(c["camera_id"])}"{sel}>{esc(c["room_name"])} ({esc(c["camera_id"])}){esc(badge)}</option>')
+                stats_badge = f" [{c['transcript_count']} stt / {c['event_count']} act]" if (c["transcript_count"] or c["event_count"]) else ""
+                cam_opts.append(f'<option value="{esc(c["camera_id"])}"{sel}>{esc(c["room_name"])} ({esc(c["camera_id"])}){esc(stats_badge)}</option>')
 
             q15 = urlencode({"date": date_str, "camera": cam_filter, "bucket": "15", "lang": lang})
             q60 = urlencode({"date": date_str, "camera": cam_filter, "bucket": "60", "lang": lang})
@@ -568,8 +588,9 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                 for b in buckets:
                     p_tags = "".join(f'<span class="tag party">{esc(str(p))}</span>' for p in (b.get("parties") or [])) or "—"
                     t_list = "<br/>".join(f"• {esc(str(t))}" for t in (b.get("topics") or [])) or "—"
+                    sub_note = f'<div class="muted">Rolled up from {int(b["active_15m_slots"])}× 15m summaries</div>' if b.get("active_15m_slots") else ""
                     rows.append(
-                        f'<tr><td><strong>{esc(str(b.get("slot_label") or ""))}</strong></td>'
+                        f'<tr><td><strong>{esc(str(b.get("slot_label") or ""))}</strong>{sub_note}</td>'
                         f'<td>{esc(str(b.get("room_name") or b.get("camera_id") or ""))}</td>'
                         f"<td>{p_tags}</td>"
                         f'<td>{esc(str(b.get("actions_summary") or "—"))}</td>'
@@ -577,13 +598,14 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                         f'<td>{int(b.get("transcript_count") or 0)} segs</td></tr>'
                     )
                 table_block = (
-                    "<table><thead><tr><th>Time Slot</th><th>Room</th><th>Parties Present</th>"
+                    "<table><thead><tr><th>Time Slot</th><th>Room / Camera</th><th>Parties Present</th>"
                     "<th>Observed Actions</th><th>Topics Discussed</th><th>Transcript</th></tr></thead>"
                     f"<tbody>{''.join(rows)}</tbody></table>"
                     if rows
-                    else '<p class="muted">No active visitors or conversations were recorded on this date/scope.</p>'
+                    else '<p class="muted">No active visitors or transcripts were recorded on this date/scope.</p>'
                 )
                 rid = esc(str(rep["report_id"]))
+                heading = "15-Minute Summaries · 每15分鐘摘要明細" if bucket == 15 else "1-Hour Summaries (Synthesized from 15-Minute Summaries) · 每小時匯總（由15分鐘摘要合成）"
                 rep_html = f"""
                 <div class="card">
                   <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:12px">
@@ -601,14 +623,14 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                   </div>
                   <h3>Executive Summary · 管理層總結</h3>
                   <div class="exec-pre" style="margin-bottom:16px">{esc(str(rep.get("executive_summary") or ""))}</div>
-                  <h3>{bucket}-Minute Slot Breakdown · 時段明細</h3>
+                  <h3>{heading}</h3>
                   {table_block}
                 </div>
                 """
             else:
                 rep_html = f"""
                 <div class="card">
-                  <p class="muted">No saved {bucket}-minute daily report yet for <strong>{esc(date_str)}</strong> ({esc(cam_filter)}). Click <strong>Generate / Refresh Report Now</strong> above to build it immediately.</p>
+                  <p class="muted">No saved {bucket}-minute daily report yet for <strong>{esc(date_str)}</strong> ({esc(cam_filter)}). Click <strong>Generate / Refresh Report Now</strong> above to build 15m → 1h summaries and assemble it.</p>
                 </div>
                 """
 
@@ -625,10 +647,13 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
             body = f"""
             <div class="card">
               <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:14px">
-                <h2 style="margin:0">Daily Management Reports · 每日會談室管理報告</h2>
+                <div>
+                  <h2 style="margin:0">Daily Management Reports · 每日管理層報告</h2>
+                  <div class="muted">Passive DB copy on every transcript → 15-min summaries → 1-hour summaries built from 15-min summaries (0 extra video processes; DVR stores video).</div>
+                </div>
                 <div class="pills">
-                  <a class="pill{" active" if bucket == 15 else ""}" href="/daily?{q15}">15-Minute Slots (每15分鐘)</a>
-                  <a class="pill{" active" if bucket == 60 else ""}" href="/daily?{q60}">1-Hour Slots (每1小時)</a>
+                  <a class="pill{" active" if bucket == 15 else ""}" href="/daily?{q15}">15-Minute Summaries (每15分鐘)</a>
+                  <a class="pill{" active" if bucket == 60 else ""}" href="/daily?{q60}">1-Hour Rollups (每1小時)</a>
                 </div>
               </div>
               <form method="post" action="/daily/generate" class="row">
@@ -638,14 +663,14 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                   <input type="date" name="date" value="{esc(date_str)}" required/>
                 </div>
                 <div class="field">
-                  <label>Room / Camera · 會談室</label>
+                  <label>Room / Camera · 會談室／鏡頭</label>
                   <select name="camera">{"".join(cam_opts)}</select>
                 </div>
                 <div class="field">
                   <label>Granularity · 時間單位</label>
                   <select name="bucket">
-                    <option value="15"{" selected" if bucket == 15 else ""}>Every 15 Minutes (每15分鐘)</option>
-                    <option value="60"{" selected" if bucket == 60 else ""}>Every 1 Hour (每1小時)</option>
+                    <option value="15"{" selected" if bucket == 15 else ""}>15-Minute Summaries (每15分鐘)</option>
+                    <option value="60"{" selected" if bucket == 60 else ""}>1-Hour Rollup from 15m (每1小時匯總)</option>
                   </select>
                 </div>
                 <div class="field">
@@ -678,10 +703,10 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
 
             cam_opts = []
             for c in cams:
-                badge = " ★ [Consented Room]" if c["enabled"] else ""
-                cam_opts.append(f'<option value="{esc(c["camera_id"])}">{esc(c["room_name"])} ({esc(c["camera_id"])}){esc(badge)}</option>')
+                stats_badge = f" [{c['transcript_count']} stt / {c['event_count']} act]" if (c["transcript_count"] or c["event_count"]) else ""
+                cam_opts.append(f'<option value="{esc(c["camera_id"])}">{esc(c["room_name"])} ({esc(c["camera_id"])}){esc(stats_badge)}</option>')
             if not cam_opts:
-                cam_opts.append('<option value="ROOM1">ROOM1 (No paired cameras online yet)</option>')
+                cam_opts.append('<option value="ROOM1">ROOM1</option>')
 
             focus_id = qs.get("report_id", "")
             focus_html = ""
@@ -689,30 +714,18 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                 rep = portal.store.get_report(focus_id)
                 if rep is not None:
                     rid = esc(str(rep["report_id"]))
-                    has_mp4 = bool(rep.get("mp4_rel_path"))
-                    mp4_btn = (
-                        f'<a class="btn green" href="/report/{rid}/download/mp4">Download Video+Audio (.MP4)</a>'
-                        if has_mp4
-                        else '<span class="tag off">No continuous MP4 segments on disk for this window</span>'
-                    )
-                    video_player = (
-                        f'<video controls preload="metadata" style="width:100%;max-height:420px;background:#000;border-radius:8px;margin-top:12px" src="/report/{rid}/download/mp4"></video>'
-                        if has_mp4 else ""
-                    )
                     focus_html = f"""
                     <div class="card" style="border-color:#2563eb;border-width:2px">
-                      <h2>Participant Copy &amp; Ad-Hoc Report Ready · 報告與副本已備妥</h2>
-                      <p><strong>{esc(str(rep["title"]))}</strong></p>
+                      <h2>Ad-Hoc Report &amp; Participant Written Copy Ready · 報告與對話紀錄副本已備妥</h2>
+                      <p><strong>{esc(str(rep["title"]))}</strong> <span class="muted">(Video recording retained on UniFi Protect DVR)</span></p>
                       <div class="row" style="margin-bottom:12px">
-                        <a class="btn" target="_blank" href="/report/{rid}/view?print=1">Print / Save PDF Record · 列印副本 PDF</a>
+                        <a class="btn green" target="_blank" href="/report/{rid}/view?print=1">Print / Save PDF Copy · 列印副本 PDF</a>
                         <a class="btn sec" target="_blank" href="/report/{rid}/view">View Report</a>
-                        {mp4_btn}
-                        <a class="btn sec" href="/report/{rid}/download/srt">Subtitles (.SRT)</a>
                         <a class="btn sec" href="/report/{rid}/download/txt">Verbatim (.TXT)</a>
-                        <a class="btn" href="/report/{rid}/download/zip">Complete Participant Bundle (.ZIP)</a>
+                        <a class="btn sec" href="/report/{rid}/download/srt">Subtitles (.SRT)</a>
+                        <a class="btn" href="/report/{rid}/download/zip">Participant Transcript Bundle (.ZIP)</a>
                       </div>
                       <div class="exec-pre">{esc(str(rep.get("executive_summary") or ""))}</div>
-                      {video_player}
                     </div>
                     """
 
@@ -722,26 +735,25 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                 rid = esc(str(r["report_id"]))
                 b_m = int(r["bucket_minutes"])
                 gran = f"{b_m}m" if b_m > 0 else "Session"
-                mp4_link = f' <a class="btn green" href="/report/{rid}/download/mp4">MP4</a>' if r.get("mp4_rel_path") else ""
                 rows.append(
                     f'<tr><td><strong>{esc(str(r["title"]))}</strong><div class="muted">{esc(iv_lib.fmt_datetime(int(r["start_ms"])))} → {esc(iv_lib.fmt_clock(int(r["end_ms"])))}</div></td>'
                     f'<td>{esc(str(r.get("room_name") or r["camera_id"]))}</td>'
                     f"<td>{esc(gran)}</td>"
                     f'<td><a class="btn sec" target="_blank" href="/report/{rid}/view?print=1">Print PDF</a> '
-                    f'<a class="btn sec" href="/report/{rid}/download/zip">Participant .ZIP</a>{mp4_link} '
+                    f'<a class="btn sec" href="/report/{rid}/download/zip">Transcript .ZIP</a> '
                     f'<a class="btn sec" href="/adhoc?report_id={rid}">Details</a></td></tr>'
                 )
 
             body = f"""
             {focus_html}
             <div class="card">
-              <h2>Create Ad-Hoc Time-Range Report &amp; Participant Copy · 建立自訂時段報告及與會者錄影／逐字稿副本</h2>
-              <p class="muted">Generates an official action &amp; verbatim transcript record (HTML/PDF + TXT + SRT) and slices the consented room's lossless MP4 recording for your exact time range.</p>
+              <h2>Create Ad-Hoc Time-Range Report &amp; Participant Transcript Copy · 建立自訂時段報告及與會者書面紀錄副本</h2>
+              <p class="muted">Assembles cached 15-minute &amp; 1-hour summaries plus the full verbatim transcript (printable HTML/PDF + TXT + SRT) for any camera and time window. Video recordings remain directly on your UniFi Protect DVR.</p>
               <form method="post" action="/adhoc/generate">
                 <input type="hidden" name="csrf_token" value="{esc(csrf)}"/>
                 <div class="row" style="margin-bottom:12px">
                   <div class="field">
-                    <label>Interview Room Camera · 會談室鏡頭</label>
+                    <label>Room / Camera · 會談室鏡頭</label>
                     <select name="camera" required>{"".join(cam_opts)}</select>
                   </div>
                   <div class="field">
@@ -757,8 +769,8 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                   <div class="field">
                     <label>Breakdown Granularity · 時間分段</label>
                     <select name="bucket">
-                      <option value="15">Every 15 Minutes (每15分鐘分段)</option>
-                      <option value="60">Every 1 Hour (每1小時分段)</option>
+                      <option value="15">15-Minute Summaries (每15分鐘分段)</option>
+                      <option value="60">1-Hour Rollups from 15m (每1小時分段)</option>
                       <option value="0">Single Unified Session (單次完整會談)</option>
                     </select>
                   </div>
@@ -775,25 +787,22 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                     <input type="text" name="title" placeholder="e.g. Client Consultation #2026-108"/>
                   </div>
                 </div>
-                <div class="row" style="margin-bottom:14px">
+                <div class="row">
                   <div class="field" style="flex:2">
                     <label>Attending Parties (Optional CSV) · 參與方姓名／代表</label>
                     <input type="text" name="parties" placeholder="e.g. Mr. Chan (Client), Ms. Lee (Manager)"/>
                   </div>
-                  <div class="field" style="justify-content:center">
-                    <label><input type="checkbox" name="include_mp4" value="1" checked/> Export Participant MP4 Video+Audio Clip</label>
-                  </div>
-                  <button type="submit" class="btn">Generate Report &amp; Participant Copy · 生成報告及副本</button>
+                  <button type="submit" class="btn">Generate Report &amp; Transcript Copy · 生成報告及書面副本</button>
                 </div>
               </form>
             </div>
             <div class="card">
-              <h3>Saved Ad-Hoc Reports &amp; Participant Copies · 已儲存之自訂報告與副本</h3>
-              {("<table><thead><tr><th>Title &amp; Window</th><th>Room</th><th>Mode</th><th>Downloads</th></tr></thead><tbody>" + "".join(rows) + "</tbody></table>") if rows else '<p class="muted">No ad-hoc reports generated yet.</p>'}
+              <h3>Saved Ad-Hoc Reports &amp; Transcript Copies · 已儲存之自訂報告與副本</h3>
+              {("<table><thead><tr><th>Title &amp; Window</th><th>Room / Camera</th><th>Mode</th><th>Downloads</th></tr></thead><tbody>" + "".join(rows) + "</tbody></table>") if rows else '<p class="muted">No ad-hoc reports generated yet.</p>'}
             </div>
             """
             self._send_html(200, _portal_shell_html(
-                title="Ad-Hoc & Participant Copy", active_nav="adhoc", body_html=body, csrf_token=csrf, flash_msg=msg, flash_err=err
+                title="Ad-Hoc & Transcript Copy", active_nav="adhoc", body_html=body, csrf_token=csrf, flash_msg=msg, flash_err=err
             ))
 
         def _render_live(self, csrf: str, qs: dict[str, str], msg: str, err: str) -> None:
@@ -805,15 +814,18 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
             cam_opts = []
             for c in cams:
                 sel = " selected" if c["camera_id"] == sel_cam else ""
-                cam_opts.append(f'<option value="{esc(c["camera_id"])}"{sel}>{esc(c["room_name"])} ({esc(c["camera_id"])})</option>')
+                cam_opts.append(f'<option value="{esc(c["camera_id"])}"{sel}>{esc(c["room_name"])} ({esc(c["camera_id"])}) [{c["transcript_count"]} stt]</option>')
 
-            events, trans, aliases, recs = ([], [], portal.store.list_party_aliases(), [])
+            events, trans, aliases = ([], [], portal.store.list_party_aliases())
             if sel_cam and sel_cam != "ALL":
-                events, trans, aliases, recs = portal.store.query_window(sel_cam, s_ms, e_ms)
+                events, trans, aliases = portal.store.query_window(sel_cam, s_ms, e_ms)
+
+            with contextlib.closing(portal.store._connect()) as conn:
+                s15_cnt = int(conn.execute("SELECT COUNT(*) FROM summaries_15m").fetchone()[0])
+                s1h_cnt = int(conn.execute("SELECT COUNT(*) FROM summaries_1h").fetchone()[0])
 
             tr_html = "".join(
                 f'<tr><td><code>{esc(iv_lib.fmt_clock(int(t["start_ms"]), with_seconds=True))}</code></td>'
-                f'<td>{esc(str(t.get("language") or "auto"))}</td>'
                 f'<td>{esc(str(t.get("source") or ""))}</td>'
                 f'<td>{esc(str(t["text"]))}</td></tr>'
                 for t in reversed(trans[-80:])
@@ -838,13 +850,22 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
             body = f"""
             <div class="card">
               <div class="row" style="justify-content:space-between;align-items:center">
-                <h2 style="margin:0">Today's Live Room Feed &amp; Party Tagging · 即時對話動作流與訪客標記 ({esc(today)})</h2>
-                <form method="get" action="/live" class="row">
-                  <select name="camera" onchange="this.form.submit()">{"".join(cam_opts)}</select>
-                  <button type="submit" class="btn sec">Refresh · 重新整理</button>
-                </form>
+                <div>
+                  <h2 style="margin:0">Live Transcript Copies, 15m→1h Rollups &amp; Party Tagging ({esc(today)})</h2>
+                  <div class="muted">Today on selected camera: <strong>{len(trans)}</strong> speech segments · <strong>{len(events)}</strong> actions · Total cached summaries: <strong>{s15_cnt}</strong> × 15m, <strong>{s1h_cnt}</strong> × 1h</div>
+                </div>
+                <div class="row">
+                  <form method="get" action="/live" class="row">
+                    <select name="camera" onchange="this.form.submit()">{"".join(cam_opts)}</select>
+                    <button type="submit" class="btn sec">Refresh</button>
+                  </form>
+                  <form method="post" action="/live/rollup" style="margin:0">
+                    <input type="hidden" name="csrf_token" value="{esc(csrf)}"/>
+                    <input type="hidden" name="camera" value="{esc(sel_cam)}"/>
+                    <button type="submit" class="btn">Run 15m → 1h Summary Rollup Now</button>
+                  </form>
+                </div>
               </div>
-              <p class="muted" style="margin:8px 0 0">Recorded MP4 segments today for selected camera: <strong>{len(recs)}</strong> · Speech segments: <strong>{len(trans)}</strong> · Action events: <strong>{len(events)}</strong></p>
             </div>
 
             <div class="row" style="align-items:stretch">
@@ -874,7 +895,7 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                   <input type="hidden" name="camera" value="{esc(sel_cam)}"/>
                   <div class="field" style="margin-bottom:10px">
                     <label>Note / Consent Record (logged at current timestamp)</label>
-                    <input type="text" name="note_text" placeholder="e.g. All 3 parties entered room and confirmed recording consent" required/>
+                    <input type="text" name="note_text" placeholder="e.g. All parties entered room and confirmed recording consent" required/>
                   </div>
                   <button type="submit" class="btn sec">Add Timestamped Note · 加入時間軸備註</button>
                 </form>
@@ -883,54 +904,42 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
 
             <div class="row" style="align-items:flex-start">
               <div class="card" style="flex:3;min-width:340px">
-                <h3>Live Verbatim Speech Stream (Whisper Large-v3) · 即時語音逐字稿</h3>
-                {("<table><thead><tr><th>Time</th><th>Lang</th><th>Src</th><th>Verbatim Speech</th></tr></thead><tbody>" + tr_html + "</tbody></table>") if tr_html else '<p class="muted">No speech segments recorded today for this camera yet.</p>'}
+                <h3>Copied Verbatim Speech Transcripts · 語音逐字稿紀錄</h3>
+                {("<table><thead><tr><th>Time</th><th>Source</th><th>Verbatim Speech</th></tr></thead><tbody>" + tr_html + "</tbody></table>") if tr_html else '<p class="muted">No speech segments recorded today for this camera yet.</p>'}
               </div>
               <div class="card" style="flex:2;min-width:300px">
-                <h3>Observed Room Actions · 畫面動作紀錄</h3>
+                <h3>Copied Room Actions &amp; Detections · 畫面動作紀錄</h3>
                 {("<table><thead><tr><th>Time</th><th>Type</th><th>Observation</th></tr></thead><tbody>" + ev_html + "</tbody></table>") if ev_html else '<p class="muted">No action events recorded today for this camera yet.</p>'}
               </div>
             </div>
             """
             self._send_html(200, _portal_shell_html(
-                title="Live Feed & Parties", active_nav="live", body_html=body, csrf_token=csrf, flash_msg=msg, flash_err=err
+                title="Live Transcripts & Parties", active_nav="live", body_html=body, csrf_token=csrf, flash_msg=msg, flash_err=err
             ))
 
         def _render_settings(self, csrf: str, msg: str, err: str) -> None:
             cams = iv_lib.discover_cameras(portal.store)
             st = portal.store.get_settings()
-            try:
-                usage = shutil.disk_usage(portal.store.paths.recordings_dir)
-                free_gb = usage.free / (1024 ** 3)
-                tot_gb = usage.total / (1024 ** 3)
-                free_pct = (usage.free * 100.0 / usage.total) if usage.total else 0.0
-                disk_line = f"{free_gb:.1f} GiB free of {tot_gb:.1f} GiB ({free_pct:.1f}% free)"
-            except OSError:
-                disk_line = "Unknown"
 
             cam_rows = []
             for c in cams:
                 cid = esc(c["camera_id"])
-                status_badge = '<span class="tag on">ONLINE</span>' if c["online"] else '<span class="tag off">IDLE/OFFLINE</span>'
-                mode_badge = '<span class="tag on">INTERVIEW ROOM ON</span>' if c["enabled"] else '<span class="tag off">Disabled</span>'
                 lg = c["summary_lang"]
                 cam_rows.append(f"""
                 <tr>
-                  <td><strong><code>{cid}</code></strong><br/>{status_badge} {mode_badge}</td>
-                  <td colspan="5">
+                  <td><strong><code>{cid}</code></strong><br/><span class="muted">{int(c["transcript_count"])} transcripts · {int(c["event_count"])} actions</span></td>
+                  <td colspan="4">
                     <form method="post" action="/settings/room" class="row" style="align-items:center">
                       <input type="hidden" name="csrf_token" value="{esc(csrf)}"/>
                       <input type="hidden" name="camera_id" value="{cid}"/>
-                      <label><input type="checkbox" name="enabled" value="1"{" checked" if c["enabled"] else ""}/> Enable Room</label>
-                      <input type="text" name="room_name" value="{esc(c["room_name"])}" placeholder="Room Name" style="width:190px"/>
-                      <label><input type="checkbox" name="continuous_record" value="1"{" checked" if c["continuous_record"] else ""}/> Lossless MP4</label>
-                      <label><input type="checkbox" name="continuous_stt" value="1"{" checked" if c["continuous_stt"] else ""}/> Continuous 60s STT</label>
+                      <label><input type="checkbox" name="enabled" value="1"{" checked" if c["enabled"] else ""}/> Include in Daily Report</label>
+                      <input type="text" name="room_name" value="{esc(c["room_name"])}" placeholder="Room Name (e.g. Interview Room 1)" style="width:220px"/>
+                      <input type="text" name="protect_camera_id" value="{esc(c.get("protect_camera_id") or "")}" placeholder="Optional Protect 24-hex ID" style="width:210px"/>
                       <select name="summary_lang">
                         <option value="bilingual"{" selected" if lg == "bilingual" else ""}>Bilingual</option>
                         <option value="en"{" selected" if lg == "en" else ""}>English</option>
                         <option value="zh-HK"{" selected" if lg == "zh-HK" else ""}>繁體中文</option>
                       </select>
-                      <label>Keep <input type="number" name="retention_days" value="{int(c["retention_days"])}" min="1" max="3650" style="width:68px"/> days</label>
                       <button type="submit" class="btn">Save</button>
                     </form>
                   </td>
@@ -940,21 +949,36 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
             def_lang = st.get("default_summary_lang", "bilingual")
             body = f"""
             <div class="card">
-              <h2>Consented Interview Room Cameras · 指定會談室錄影鏡頭設定</h2>
-              <p class="muted">Only cameras enabled below record continuous 5-minute lossless MP4 segments &amp; 60-second Whisper Large-v3 transcripts. Current storage: <strong>{esc(disk_line)}</strong>.</p>
+              <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:10px">
+                <div>
+                  <h2 style="margin:0">Camera Room Labels &amp; Daily Report Scope · 鏡頭房間名稱與報告範圍</h2>
+                  <div class="muted">Every camera's speech transcripts &amp; actions are copied passively into SQLite (0 extra video processes, 0 MP4 duplication). Assign friendly room names below.</div>
+                </div>
+                <form method="post" action="/settings/backfill" style="margin:0">
+                  <input type="hidden" name="csrf_token" value="{esc(csrf)}"/>
+                  <button type="submit" class="btn sec">Import Historical Transcripts from Keystone DB</button>
+                </form>
+              </div>
               <table>
-                <thead><tr><th>Camera ID &amp; State</th><th colspan="5">Interview Room Configuration</th></tr></thead>
-                <tbody>{"".join(cam_rows) or '<tr><td colspan="6" class="muted">No cameras discovered yet. You can also enable a camera via CLI: keystone-interview-ctl enable-room &lt;CAMERA_ID&gt;</td></tr>'}</tbody>
+                <thead><tr><th>Camera ID &amp; Records</th><th colspan="4">Room Display Name &amp; Language</th></tr></thead>
+                <tbody>{"".join(cam_rows) or '<tr><td colspan="5" class="muted">No cameras discovered yet.</td></tr>'}</tbody>
               </table>
             </div>
 
             <div class="card">
-              <h2>Daily Schedule, Consent Notice &amp; Retention · 每日自動報告與保留期設定</h2>
+              <h2>15m → 1h Automatic Rollup &amp; Daily Schedule · 自動每15分鐘／每小時摘要排程</h2>
               <form method="post" action="/settings/global">
                 <input type="hidden" name="csrf_token" value="{esc(csrf)}"/>
                 <div class="row" style="margin-bottom:12px">
                   <div class="field">
-                    <label>Auto-Generate Daily 15m &amp; 1h Reports</label>
+                    <label>Auto 15-Min &amp; 1-Hour Summary Rollups</label>
+                    <select name="rollup_auto_enabled">
+                      <option value="1"{" selected" if st.get("rollup_auto_enabled", "1") == "1" else ""}>Enabled (:00/:15/:30/:45 → hourly)</option>
+                      <option value="0"{" selected" if st.get("rollup_auto_enabled") == "0" else ""}>Manual Only</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label>Auto-Assemble Daily Report</label>
                     <select name="daily_auto_enabled">
                       <option value="1"{" selected" if st.get("daily_auto_enabled", "1") == "1" else ""}>Enabled (自動生成)</option>
                       <option value="0"{" selected" if st.get("daily_auto_enabled") == "0" else ""}>Disabled (手動)</option>
@@ -972,17 +996,9 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                       <option value="zh-HK"{" selected" if def_lang == "zh-HK" else ""}>繁體中文</option>
                     </select>
                   </div>
-                  <div class="field">
-                    <label>Default MP4 Retention (Days)</label>
-                    <input type="number" name="default_retention_days" value="{esc(st.get("default_retention_days", "14"))}" min="1" max="3650"/>
-                  </div>
-                  <div class="field">
-                    <label>Min Free Disk Floor (%)</label>
-                    <input type="number" name="min_free_disk_pct" value="{esc(st.get("min_free_disk_pct", "15"))}" min="5" max="75"/>
-                  </div>
                 </div>
                 <div class="field" style="margin-bottom:12px">
-                  <label>Official Room Consent Banner (printed on every Management &amp; Participant Copy report)</label>
+                  <label>Official Room Consent Banner (printed on Management &amp; Participant Transcript Copies)</label>
                   <textarea name="default_consent_notice" rows="2">{esc(st.get("default_consent_notice", iv_lib.DEFAULT_CONSENT_NOTICE))}</textarea>
                 </div>
                 <button type="submit" class="btn">Save Schedule &amp; Policy · 儲存設定</button>
@@ -1000,7 +1016,7 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
             </div>
             """
             self._send_html(200, _portal_shell_html(
-                title="Rooms & Settings", active_nav="settings", body_html=body, csrf_token=csrf, flash_msg=msg, flash_err=err
+                title="Cameras & Schedule", active_nav="settings", body_html=body, csrf_token=csrf, flash_msg=msg, flash_err=err
             ))
 
         # --------------------------------------------------------------
@@ -1028,7 +1044,7 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                     return
                 tok, _ = portal.sessions.create_session()
                 cookie = f"{SESSION_COOKIE}={tok}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_TTL_SECONDS}"
-                self._redirect("/settings?" + urlencode({"msg": "Portal PIN configured. Enable your consented Interview Room camera(s) below."}), extra_headers={"Set-Cookie": cookie})
+                self._redirect("/daily?" + urlencode({"msg": "Portal PIN configured."}), extra_headers={"Set-Cookie": cookie})
                 return
 
             if route == "/login":
@@ -1077,7 +1093,7 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                     )
                     self._redirect("/daily?" + urlencode({
                         "date": date_str, "camera": cam, "bucket": str(bucket), "lang": lang,
-                        "msg": f"Generated {bucket}-minute daily management report for {date_str}.",
+                        "msg": f"Generated {bucket}-minute daily report for {date_str}.",
                     }))
                 except Exception as exc:
                     self._redirect("/daily?" + urlencode({"date": date_str, "err": str(exc)}))
@@ -1100,16 +1116,23 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                         summary_lang=form.get("lang", "bilingual"),
                         title=form.get("title", ""),
                         explicit_parties=parties,
-                        include_participant_mp4=(form.get("include_mp4") == "1"),
-                        ffmpeg_path=portal.ffmpeg_path,
                         llm_fn=portal.llm_fn,
                     )
                     self._redirect("/adhoc?" + urlencode({
                         "report_id": rep["report_id"],
-                        "msg": "Report & Participant Copy generated.",
+                        "msg": "Report & Participant Transcript Copy generated.",
                     }))
                 except Exception as exc:
                     self._redirect("/adhoc?" + urlencode({"err": str(exc)}))
+                return
+
+            if route == "/live/rollup":
+                cam = form.get("camera", "ALL").strip()
+                stats = iv_lib.run_periodic_rollups(portal.store, lookback_hours=24, llm_fn=portal.llm_fn)
+                self._redirect("/live?" + urlencode({
+                    "camera": cam,
+                    "msg": f"Completed rollup across {stats['cameras']} active camera(s): {stats['slots_15m']} x 15m summaries -> {stats['slots_1h']} x 1h rollups.",
+                }))
                 return
 
             if route == "/live/tag-party":
@@ -1155,24 +1178,28 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                         cid,
                         room_name=form.get("room_name", "").strip() or None,
                         enabled=(form.get("enabled") == "1"),
-                        continuous_record=(form.get("continuous_record") == "1"),
-                        continuous_stt=(form.get("continuous_stt") == "1"),
                         summary_lang=form.get("summary_lang", "bilingual"),
-                        retention_days=max(1, int(form.get("retention_days") or 14)),
+                        protect_camera_id=form.get("protect_camera_id", "").strip() or None,
                     )
-                self._redirect("/settings?" + urlencode({"msg": f"Updated room settings for {cid}."}))
+                self._redirect("/settings?" + urlencode({"msg": f"Saved camera settings for {cid}."}))
+                return
+
+            if route == "/settings/backfill":
+                imported = portal.store.backfill_from_activity_db()
+                self._redirect("/settings?" + urlencode({
+                    "msg": f"Imported {imported['transcripts']} transcripts and {imported['events']} actions from Keystone activity DB.",
+                }))
                 return
 
             if route == "/settings/global":
                 portal.store.set_settings({
+                    "rollup_auto_enabled": "1" if form.get("rollup_auto_enabled") == "1" else "0",
                     "daily_auto_enabled": "1" if form.get("daily_auto_enabled") == "1" else "0",
                     "daily_report_time": form.get("daily_report_time", "23:55").strip() or "23:55",
                     "default_summary_lang": form.get("default_summary_lang", "bilingual"),
-                    "default_retention_days": str(max(1, int(form.get("default_retention_days") or 14))),
-                    "min_free_disk_pct": str(max(5, min(75, int(form.get("min_free_disk_pct") or 15)))),
                     "default_consent_notice": form.get("default_consent_notice", "").strip() or iv_lib.DEFAULT_CONSENT_NOTICE,
                 })
-                self._redirect("/settings?" + urlencode({"msg": "Saved schedule & retention policy."}))
+                self._redirect("/settings?" + urlencode({"msg": "Saved 15m->1h rollup & daily report schedule."}))
                 return
 
             if route == "/settings/pin":
@@ -1200,9 +1227,8 @@ def build_server(
     port: int = 8090,
     start_scheduler: bool = True,
     llm_fn: Callable[..., str | None] | None = None,
-    ffmpeg_path: str = "ffmpeg",
 ) -> tuple[ThreadingHTTPServer, InterviewPortalApp]:
-    portal = InterviewPortalApp(store, llm_fn=llm_fn, ffmpeg_path=ffmpeg_path)
+    portal = InterviewPortalApp(store, llm_fn=llm_fn)
     if start_scheduler:
         portal.start_scheduler()
     httpd = ThreadingHTTPServer((bind_host, port), make_handler_class(portal))
@@ -1210,17 +1236,16 @@ def build_server(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Keystone Consented Interview Room Web Portal & Daily Report Server")
+    parser = argparse.ArgumentParser(description="Keystone Per-Camera Transcript & 15m->1h Report Web Portal")
     parser.add_argument("--keystone-dir", default="", help="Keystone root directory (default: $KEYSTONE_DIR or /opt/keystone)")
     parser.add_argument("--bind", default=os.environ.get("KEYSTONE_INTERVIEW_BIND", "0.0.0.0"), help="Listen address (default: 0.0.0.0)")
     parser.add_argument("--port", type=int, default=int(os.environ.get("KEYSTONE_INTERVIEW_PORT", "8090")), help="TCP port (default: 8090)")
-    parser.add_argument("--no-scheduler", action="store_true", help="Disable background daily report & retention thread")
+    parser.add_argument("--no-scheduler", action="store_true", help="Disable background 15m->1h & daily report scheduler")
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
     paths = iv_lib.resolve_interview_paths(keystone_dir=args.keystone_dir or None)
     store = iv_lib.InterviewStore(paths)
-    # Create convenience host symlink <keystone_dir>/reports -> state/interview/reports if absent
     host_reports = paths.keystone_dir / "reports"
     if not host_reports.exists() and paths.keystone_dir.is_dir():
         with contextlib.suppress(OSError):
@@ -1233,7 +1258,7 @@ def main(argv: list[str] | None = None) -> int:
         start_scheduler=not args.no_scheduler,
     )
     LOG.info(
-        "Keystone Interview Room Portal listening on http://%s:%d (DB: %s)",
+        "Keystone Transcript & Action Report Portal listening on http://%s:%d (DB: %s)",
         args.bind,
         args.port,
         paths.db_path,

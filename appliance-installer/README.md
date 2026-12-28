@@ -115,17 +115,18 @@ Plug any **4:3 (`80x25+`)** or **16:9 (`120x34+`..`320x90`)** monitor and USB ke
 
 ---
 
-## 4b. Consented Interview Room Portal (`http://<appliance-ip>:8090`) & `keystone-interview-ctl`
+## 4b. Per-Camera Transcript & `15m → 1h` Report Portal (`http://<appliance-ip>:8090`) & `keystone-interview-ctl`
 
 Every installed appliance also runs **`keystone-interview.service`** (`http://<appliance-ip>:8090`, protected by your `tty1` Admin PIN or a dedicated Portal PIN/password):
 
-* **Opt-In Per Camera (`/settings`):** Enable **Consented Interview Room Mode** on designated interview-room cameras to record continuous lossless 5-minute `.mp4` segments (`0` extra RTSP streams) and continuous 60-second `faster-whisper-large-v3` transcripts (`en` / `yue` / `zh` / 100 languages) with automatic ring-buffer retention (default `14` days + `15%` free-disk floor).
-* **Daily Management Reports (`/daily`):** View or print (`Save as PDF`) daily per-camera or all-rooms reports broken down by **15-minute** or **1-hour** slots (Parties Present, Observed Physical Actions, Topics Discussed via local `Ollama qwen3.5:9b`, and Full Verbatim Transcript).
-* **Ad-Hoc Time-Range & Participant Copy (`/adhoc`):** Select any camera + start/end timestamp to export a **Participant Copy** bundle (`Interview-Record.html` printable PDF + `Subtitles.srt` + `Transcript.txt` + lossless `Interview-Recording.mp4` video+audio clip).
+* **Zero Extra Video Processes / Zero MP4 Duplication:** Video stays on your UniFi Protect DVR. Whenever Keystone transcribes speech or detects actions/faces on any camera, `sitecustomize.py` passively copies the full untruncated transcript segments and action events into `state/interview/interview_room.sqlite3`.
+* **Hierarchical `15-Minute` → `1-Hour` Rollup:** Every 15 minutes (`:00`, `:15`, `:30`, `:45`), active camera windows are summarized via local `Ollama qwen3.5:9b` into `summaries_15m`; every hour (`:00`), `summaries_1h` is synthesized **directly from that hour's 15-minute summaries**.
+* **Daily & Ad-Hoc Participant Transcript Copies (`/daily` & `/adhoc`):** View or print (`Save as PDF`) daily `15-minute` and `1-hour` management reports, or generate custom time-range **Participant Transcript Copies** (`Interview-Record.html` printable PDF + `Transcript.txt` + `Subtitles.srt`).
 * **Headless CLI (`keystone-interview-ctl`):**
   ```bash
   sudo keystone-interview-ctl rooms
-  sudo keystone-interview-ctl enable-room <CAMERA_ID> --name "Interview Room 1" --lang bilingual
+  sudo keystone-interview-ctl label-room <CAMERA_ID> --name "Interview Room 1" --lang bilingual
+  sudo keystone-interview-ctl rollup --hours 24
   sudo keystone-interview-ctl daily --bucket both
   sudo keystone-interview-ctl adhoc --camera <CAMERA_ID> --start "2026-12-27 14:00" --end "2026-12-27 15:00" --parties "Party A, Party B"
   ```

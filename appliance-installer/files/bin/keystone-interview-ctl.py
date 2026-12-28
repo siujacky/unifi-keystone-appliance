@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Headless CLI for Consented Interview Room Configuration, Daily 15m/1h Reports & Ad-Hoc Participant Copies."""
+"""Headless CLI for Per-Camera Transcript & Action Summaries (15m -> 1h Rollup), Daily & Ad-Hoc Reports."""
 
 from __future__ import annotations
 
@@ -37,23 +37,28 @@ def _sync_ufw_port(store: iv_lib.InterviewStore, port: int) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Keystone Interview Room Reporting & Participant Copy CLI")
+    parser = argparse.ArgumentParser(description="Keystone Per-Camera Transcript & 15m->1h Report CLI")
     parser.add_argument("--keystone-dir", default="", help="Keystone directory (default: $KEYSTONE_DIR or /opt/keystone)")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_rooms = sub.add_parser("rooms", help="List discovered Protect cameras and Interview Room status")
+    p_rooms = sub.add_parser("rooms", help="List cameras with copied transcript & action counts")
     p_rooms.add_argument("--json", action="store_true")
 
-    p_en = sub.add_parser("enable-room", help="Enable Consented Interview Room recording & continuous STT for a camera")
-    p_en.add_argument("camera_id", help="Camera MAC or ID")
+    p_en = sub.add_parser("label-room", aliases=["enable-room"], help="Name a camera/room and include it in daily reports")
+    p_en.add_argument("camera_id", help="Camera MAC or Protect ID")
     p_en.add_argument("--name", default="", help="Friendly room name (e.g. 'Interview Room 1')")
     p_en.add_argument("--lang", default="bilingual", choices=iv_lib.SUMMARY_LANGUAGES)
-    p_en.add_argument("--retention-days", type=int, default=14)
-    p_en.add_argument("--no-mp4", action="store_true", help="Disable continuous 5-min MP4 recording")
-    p_en.add_argument("--no-continuous-stt", action="store_true", help="Disable continuous 60s Whisper STT")
+    p_en.add_argument("--protect-id", default="", help="Optional Protect 24-hex camera ID to merge with MAC")
 
-    p_dis = sub.add_parser("disable-room", help="Disable Interview Room mode for a camera")
+    p_dis = sub.add_parser("exclude-room", aliases=["disable-room"], help="Exclude a camera from ALL-rooms daily reports")
     p_dis.add_argument("camera_id")
+
+    p_bf = sub.add_parser("backfill", help="Import historical transcripts & captions from Keystone state/activity.sqlite3")
+    p_bf.add_argument("--limit", type=int, default=5000)
+
+    p_ru = sub.add_parser("rollup", help="Run 15-minute summaries and synthesize 1-hour summaries from 15-minute summaries")
+    p_ru.add_argument("--hours", type=int, default=24, help="Lookback hours (default: 24)")
+    p_ru.add_argument("--lang", default="", choices=("", *iv_lib.SUMMARY_LANGUAGES))
 
     p_tag = sub.add_parser("tag-party", help="Tag a visiting party name for a camera/time window or Face ID")
     p_tag.add_argument("--camera", default="*", help="Camera ID or '*' for all rooms")
@@ -63,29 +68,26 @@ def main(argv: list[str] | None = None) -> int:
     p_tag.add_argument("--start", default="", help="Optional start time 'YYYY-MM-DD HH:MM'")
     p_tag.add_argument("--end", default="", help="Optional end time 'YYYY-MM-DD HH:MM'")
 
-    p_daily = sub.add_parser("daily", help="Generate daily management report (15-min, 1-hour, or both)")
+    p_daily = sub.add_parser("daily", help="Generate daily management report (15-min, 1-hour from 15m, or both)")
     p_daily.add_argument("--date", default="", help="YYYY-MM-DD (default: today)")
     p_daily.add_argument("--bucket", default="both", choices=("15", "60", "both"))
     p_daily.add_argument("--camera", default="ALL", help="ALL or specific camera ID")
     p_daily.add_argument("--lang", default="", choices=("", *iv_lib.SUMMARY_LANGUAGES))
     p_daily.add_argument("--json", action="store_true")
 
-    p_adhoc = sub.add_parser("adhoc", help="Generate ad-hoc time-range report & Participant Copy (HTML/PDF + SRT + MP4)")
+    p_adhoc = sub.add_parser("adhoc", help="Generate ad-hoc time-range report & printable Participant Transcript Copy")
     p_adhoc.add_argument("--camera", required=True, help="Camera ID")
     p_adhoc.add_argument("--start", required=True, help="Start timestamp 'YYYY-MM-DD HH:MM[:SS]'")
     p_adhoc.add_argument("--end", required=True, help="End timestamp 'YYYY-MM-DD HH:MM[:SS]'")
-    p_adhoc.add_argument("--bucket", type=int, default=15, choices=(15, 60, 0), help="15, 60, or 0 (single session)")
+    p_adhoc.add_argument("--bucket", type=int, default=15, choices=(15, 60, 0), help="15, 60 (from 15m), or 0 (session)")
     p_adhoc.add_argument("--lang", default="", choices=("", *iv_lib.SUMMARY_LANGUAGES))
     p_adhoc.add_argument("--title", default="", help="Optional meeting/case title")
     p_adhoc.add_argument("--parties", default="", help="Comma-separated party names")
-    p_adhoc.add_argument("--no-mp4", action="store_true", help="Skip slicing MP4 video clip")
-    p_adhoc.add_argument("--export-dir", default="", help="Optional directory to copy Participant Copy artifacts into")
+    p_adhoc.add_argument("--export-dir", default="", help="Optional directory to copy Participant Transcript artifacts into")
     p_adhoc.add_argument("--json", action="store_true")
 
-    p_pin = sub.add_parser("set-pin", help="Set or update the :8090 Interview Web Portal PIN/password")
+    p_pin = sub.add_parser("set-pin", help="Set or update the :8090 Report Web Portal PIN/password")
     p_pin.add_argument("pin", nargs="?", default="", help="4-64 char PIN/password (prompted securely if omitted)")
-
-    sub.add_parser("prune", help="Enforce recording retention days and disk free-space safety floor now")
 
     p_fw = sub.add_parser("sync-firewall", help="Sync UFW rule for :8090 when UFW is active")
     p_fw.add_argument("--port", type=int, default=8090)
@@ -99,35 +101,43 @@ def main(argv: list[str] | None = None) -> int:
         if args.json:
             print(json.dumps(cams, indent=2, ensure_ascii=False))
         else:
-            print(f"{'CAMERA_ID':<16} {'ENABLED':<9} {'ONLINE':<8} {'KEEP':<6} {'LANG':<10} ROOM_NAME")
-            print("-" * 76)
+            print(f"{'CAMERA_ID':<26} {'DAILY':<7} {'STT':<6} {'ACT':<7} {'LANG':<10} ROOM_NAME")
+            print("-" * 82)
             for c in cams:
                 print(
-                    f"{c['camera_id']:<16} "
-                    f"{('ON' if c['enabled'] else 'off'):<9} "
-                    f"{('yes' if c['online'] else 'no'):<8} "
-                    f"{str(c['retention_days']) + 'd':<6} "
+                    f"{c['camera_id']:<26} "
+                    f"{('ON' if c['enabled'] else 'off'):<7} "
+                    f"{c['transcript_count']:<6} "
+                    f"{c['event_count']:<7} "
                     f"{c['summary_lang']:<10} "
                     f"{c['room_name']}"
                 )
         return 0
 
-    if args.cmd == "enable-room":
+    if args.cmd in ("label-room", "enable-room"):
         room = store.upsert_room(
             args.camera_id,
             room_name=args.name or None,
             enabled=True,
-            continuous_record=not args.no_mp4,
-            continuous_stt=not args.no_continuous_stt,
             summary_lang=args.lang,
-            retention_days=args.retention_days,
+            protect_camera_id=args.protect_id or None,
         )
-        print(f"Enabled Interview Room: {room['camera_id']} ({room['room_name']}) [MP4={bool(room['continuous_record'])}, STT={bool(room['continuous_stt'])}, lang={room['summary_lang']}]")
+        print(f"Configured Room: {room['camera_id']} ({room['room_name']}) [daily=ON, lang={room['summary_lang']}]")
         return 0
 
-    if args.cmd == "disable-room":
+    if args.cmd in ("exclude-room", "disable-room"):
         room = store.upsert_room(args.camera_id, enabled=False)
-        print(f"Disabled Interview Room: {room['camera_id']} ({room['room_name']})")
+        print(f"Excluded from ALL-rooms daily report: {room['camera_id']} ({room['room_name']})")
+        return 0
+
+    if args.cmd == "backfill":
+        imported = store.backfill_from_activity_db(limit=args.limit)
+        print(json.dumps(imported, indent=2))
+        return 0
+
+    if args.cmd == "rollup":
+        stats = iv_lib.run_periodic_rollups(store, lookback_hours=args.hours, summary_lang=args.lang or None)
+        print(json.dumps(stats, indent=2))
         return 0
 
     if args.cmd == "tag-party":
@@ -180,12 +190,11 @@ def main(argv: list[str] | None = None) -> int:
             summary_lang=args.lang or None,
             title=args.title,
             explicit_parties=parties,
-            include_participant_mp4=not args.no_mp4,
         )
         if args.export_dir:
             exp = Path(args.export_dir).resolve()
             exp.mkdir(parents=True, exist_ok=True)
-            for key in ("html_rel_path", "md_rel_path", "txt_rel_path", "srt_rel_path", "mp4_rel_path", "zip_rel_path"):
+            for key in ("html_rel_path", "md_rel_path", "txt_rel_path", "srt_rel_path", "zip_rel_path"):
                 rel = rep.get(key)
                 if rel:
                     src = paths.interview_dir / str(rel)
@@ -198,17 +207,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  HTML/Print-PDF : {paths.interview_dir / rep['html_rel_path']}")
             print(f"  Verbatim TXT   : {paths.interview_dir / rep['txt_rel_path']}")
             print(f"  Subtitles SRT  : {paths.interview_dir / rep['srt_rel_path']}")
-            if rep.get("mp4_rel_path"):
-                print(f"  Recording MP4  : {paths.interview_dir / rep['mp4_rel_path']}")
-            else:
-                print(f"  Recording MP4  : (none — {rep.get('mp4_note', 'not requested')})")
-            print(f"  Participant ZIP: {paths.interview_dir / rep['zip_rel_path']}")
+            print(f"  Transcript ZIP : {paths.interview_dir / rep['zip_rel_path']}")
         return 0
 
     if args.cmd == "set-pin":
         pin = args.pin.strip()
         if not pin:
-            p1 = getpass.getpass("New Interview Portal PIN/Password (4-64 chars): ").strip()
+            p1 = getpass.getpass("New Report Portal PIN/Password (4-64 chars): ").strip()
             p2 = getpass.getpass("Confirm PIN/Password: ").strip()
             if p1 != p2:
                 print("Error: PIN confirmation did not match.", file=sys.stderr)
@@ -216,11 +221,6 @@ def main(argv: list[str] | None = None) -> int:
             pin = p1
         store.set_portal_secret(pin)
         print("Portal PIN/password updated.")
-        return 0
-
-    if args.cmd == "prune":
-        stats = store.enforce_retention()
-        print(json.dumps(stats, indent=2))
         return 0
 
     if args.cmd == "sync-firewall":

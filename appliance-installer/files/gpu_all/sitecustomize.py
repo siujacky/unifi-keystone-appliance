@@ -535,99 +535,11 @@ def _register_inprocess_multi_aiports() -> None:
     app.KeystoneRuntime._inproc_multi_aiport_patched = True
 
 
-def _build_wav_bytes_16k(pcm_s16le: bytes) -> bytes:
-    import io
-    import wave
-
-    buf = io.BytesIO()
-    with wave.open(buf, "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(16_000)
-        wf.writeframes(pcm_s16le)
-    return buf.getvalue()
-
-
-def _post_whisper_verbose_json(
-    *,
-    base_url: str,
-    model: str,
-    wav_bytes: bytes,
-    language: str = "",
-    api_key: str = "",
-    timeout: float = 45.0,
-) -> dict[str, Any] | None:
-    import json
-    import secrets
-    import urllib.request
-
-    boundary = f"----KeystoneInterview{secrets.token_hex(12)}"
-    parts: list[bytes] = []
-
-    def _add_field(name: str, val: str) -> None:
-        parts.append(
-            f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{val}\r\n".encode("utf-8")
-        )
-
-    _add_field("model", model)
-    _add_field("response_format", "verbose_json")
-    if language and language.lower() != "auto":
-        _add_field("language", language)
-
-    parts.append(
-        (
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="file"; filename="chunk.wav"\r\n'
-            f"Content-Type: audio/wav\r\n\r\n"
-        ).encode("utf-8")
-        + wav_bytes
-        + b"\r\n"
-    )
-    parts.append(f"--{boundary}--\r\n".encode("utf-8"))
-    body = b"".join(parts)
-
-    url = base_url.rstrip("/")
-    if not url.endswith("/v1/audio/transcriptions"):
-        if url.endswith("/v1"):
-            url = f"{url}/audio/transcriptions"
-        else:
-            url = f"{url}/v1/audio/transcriptions"
-
-    headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8", errors="replace"))
-
-
-def _pcm_rms_s16le(pcm: bytes) -> float:
-    if len(pcm) < 2:
-        return 0.0
-    try:
-        import numpy as np
-
-        arr = np.frombuffer(pcm, dtype=np.int16).astype(np.float32)
-        return float(np.sqrt(np.mean(arr * arr))) if arr.size else 0.0
-    except Exception:
-        import array
-        import math
-
-        samples = array.array("h")
-        samples.frombytes(pcm[: len(pcm) - (len(pcm) % 2)])
-        if not samples:
-            return 0.0
-        return math.sqrt(sum(s * s for s in samples) / len(samples))
-
-
 def _register_interview_room_capture() -> None:
-    """Tap untruncated STT/actions & run opt-in continuous room MP4 + 60s Whisper STT."""
+    """Passive zero-extra-process DB copy tap: saves every camera's untruncated transcripts & actions."""
     try:
         import asyncio
-        import contextlib
-        import datetime as dt
-        from keystone import aiport, aiport_flv, app, stt, worker
+        from keystone import aiport, app, stt, worker
         import interview_report_lib as iv_lib
     except ImportError:
         return
@@ -635,7 +547,6 @@ def _register_interview_room_capture() -> None:
         return
 
     active_runtime_box: list[Any] = []
-    enabled_rooms_cache: dict[str, dict[str, Any]] = {}
     store_box: list[Any] = []
 
     def _get_store() -> Any | None:
@@ -673,6 +584,9 @@ def _register_interview_room_capture() -> None:
             for mac, pid in ids_by_mac.items():
                 if iv_lib.normalize_camera_id(pid) == norm:
                     return iv_lib.normalize_camera_id(mac)
+        st_obj = _get_store()
+        if st_obj is not None:
+            return st_obj.resolve_canonical_camera_id(norm)
         return norm
 
     def _submit_db(fn: Any, *args: Any, **kwargs: Any) -> None:
@@ -685,7 +599,7 @@ def _register_interview_room_capture() -> None:
             except Exception as exc:
                 LOG.debug("Interview DB sync write error: %s", exc)
 
-    # 1. Untruncated Protect speechToText segment tap (bypasses worker.py's [:500] char truncation)
+    # 1. Untruncated Protect speechToText segment copy (bypasses worker.py [:500] char truncation; 0 extra processes)
     orig_build_stt_payload = stt.build_stt_payload
 
     def _tapped_build_stt_payload(camera: str, event: str, segments: list[dict[str, Any]]) -> dict[str, Any]:
@@ -716,7 +630,7 @@ def _register_interview_room_capture() -> None:
     stt.build_stt_payload = _tapped_build_stt_payload
     worker.build_stt_payload = _tapped_build_stt_payload
 
-    # 2. WorkerService caption & Face ID activity tap
+    # 2. WorkerService caption & Face ID activity copy
     orig_worker_record = worker.WorkerService.record_activity
 
     async def _tapped_worker_record(
@@ -751,22 +665,14 @@ def _register_interview_room_capture() -> None:
                             summary_text=desc or f"Identified: {', '.join(idents)}",
                         )
         except Exception as exc:
-            LOG.debug("Interview worker activity tap skipped: %s", exc)
+            LOG.debug("Interview worker activity copy skipped: %s", exc)
         return item
 
     worker.WorkerService.record_activity = _tapped_worker_record
 
-    # 3. AiPortService smart enter/leave, face, package & audio event taps + audio keep-alive
+    # 3. AiPortService smart enter/leave, face, package & audio event copies
     orig_emit_smart = aiport.AiPortService._emit_smart_event
     orig_aiport_record = aiport.AiPortService._record_activity
-    orig_audio_vad_wanted = aiport.AiPortService._audio_vad_wanted
-
-    def _patched_audio_vad_wanted(self: Any, cam: Any) -> bool:
-        if orig_audio_vad_wanted(self, cam):
-            return True
-        cid = iv_lib.normalize_camera_id(getattr(cam, "device_id", ""))
-        room = enabled_rooms_cache.get(cid)
-        return bool(room and getattr(cam, "audio", True) and (room.get("continuous_record") or room.get("continuous_stt")))
 
     async def _tapped_emit_smart(self: Any, cam: Any, payload: dict[str, Any]) -> None:
         await orig_emit_smart(self, cam, payload)
@@ -796,7 +702,7 @@ def _register_interview_room_capture() -> None:
                             summary_text=f"{verb}: {', '.join(types)}",
                         )
         except Exception as exc:
-            LOG.debug("Interview smart-event tap skipped: %s", exc)
+            LOG.debug("Interview smart-event copy skipped: %s", exc)
 
     async def _tapped_aiport_record(self: Any, entry: dict[str, Any], *, thumb_jpeg: bytes | None = None) -> None:
         await orig_aiport_record(self, entry, thumb_jpeg=thumb_jpeg)
@@ -830,445 +736,10 @@ def _register_interview_room_capture() -> None:
                         summary_text=desc or f"{mapped_kind}: {', '.join(idents)}",
                     )
         except Exception as exc:
-            LOG.debug("Interview aiport activity tap skipped: %s", exc)
+            LOG.debug("Interview aiport activity copy skipped: %s", exc)
 
-    aiport.AiPortService._audio_vad_wanted = _patched_audio_vad_wanted
     aiport.AiPortService._emit_smart_event = _tapped_emit_smart
     aiport.AiPortService._record_activity = _tapped_aiport_record
-
-    # 4. Opt-in continuous lossless 5-min MP4 segment recorder & 60s Whisper Large-v3 transcriber
-    async def _feed_fd_from_sub(sub: Any, write_fd: int) -> None:
-        loop = asyncio.get_running_loop()
-        try:
-            while (chunk := await sub.read()) is not None:
-                await loop.run_in_executor(None, os.write, write_fd, chunk)
-        except OSError:
-            pass
-        finally:
-            sub.close()
-            with contextlib.suppress(OSError):
-                os.close(write_fd)
-
-    async def _wait_sub_initialized(sub: Any, timeout: float) -> bool:
-        deadline = time.monotonic() + timeout
-        while not sub.closed and time.monotonic() < deadline:
-            if sub.initialized:
-                return True
-            await asyncio.sleep(0.05)
-        return bool(sub.initialized and not sub.closed)
-
-    async def _record_camera_mp4_loop(rt: Any, port: Any, cam: Any, cid: str) -> None:
-        import signal
-
-        segment_seconds = 300.0
-        while True:
-            room = enabled_rooms_cache.get(cid)
-            if not room or not room.get("continuous_record") or not port._camera_active(cam):
-                return
-            relay = port._local_flv_relay(cam)
-            use_relay = bool(relay is not None and relay.running)
-            stream_url = str(getattr(cam, "stream_url", "") or "").strip()
-            if not use_relay and not stream_url:
-                await asyncio.sleep(2.0)
-                continue
-
-            v_sub = None
-            a_sub = None
-            if use_relay and relay is not None:
-                if getattr(cam, "audio", True) and not relay.audio_active:
-                    relay.refresh_audio()
-                v_sub = relay.subscribe_local(video=True, audio=False)
-                if not await _wait_sub_initialized(v_sub, 6.0):
-                    v_sub.close()
-                    v_sub = None
-                    if not stream_url:
-                        await asyncio.sleep(2.0)
-                        continue
-                    use_relay = False
-                elif relay.audio_active:
-                    cand_a = relay.subscribe_local(video=False, audio=True)
-                    if await _wait_sub_initialized(cand_a, 1.5):
-                        a_sub = cand_a
-                    else:
-                        cand_a.close()
-
-            st_obj = _get_store()
-            if st_obj is None:
-                if v_sub is not None:
-                    v_sub.close()
-                if a_sub is not None:
-                    a_sub.close()
-                await asyncio.sleep(5.0)
-                continue
-
-            seg_start_ms = iv_lib.now_ms()
-            dt_now = dt.datetime.fromtimestamp(seg_start_ms / 1000.0).astimezone()
-            day_dir = st_obj.paths.recordings_dir / cid / dt_now.strftime("%Y-%m-%d")
-            day_dir.mkdir(parents=True, exist_ok=True)
-            iv_lib.ensure_shared_permissions(day_dir, is_dir=True)
-            stamp = dt_now.strftime("%Y%m%d_%H%M%S")
-            part_path = day_dir / f"{cid}_{stamp}.part.mp4"
-            final_path = day_dir / f"{cid}_{stamp}.mp4"
-
-            aud_r, aud_w = (-1, -1)
-            proc = None
-            v_task = None
-            a_task = None
-            has_audio_track = bool(a_sub is not None or (not use_relay and getattr(cam, "audio", True)))
-            try:
-                pass_fds: tuple[int, ...] = ()
-                if use_relay and v_sub is not None:
-                    cmd = [
-                        rt.config.ffmpeg_path, "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
-                        "-fflags", "+genpts", "-use_wallclock_as_timestamps", "1", "-f", "flv", "-i", "pipe:0",
-                    ]
-                    if a_sub is not None:
-                        aud_r, aud_w = os.pipe()
-                        os.set_inheritable(aud_r, True)
-                        pass_fds = (aud_r,)
-                        cmd += [
-                            "-fflags", "+genpts", "-use_wallclock_as_timestamps", "1",
-                            "-f", "flv", "-i", f"pipe:{aud_r}",
-                            "-map", "0:v:0", "-map", "1:a:0",
-                            "-c:v", "copy", "-c:a", "aac", "-b:a", "96k",
-                        ]
-                    else:
-                        cmd += ["-map", "0:v:0", "-c:v", "copy", "-an"]
-                    stdin_mode: int | None = asyncio.subprocess.PIPE
-                else:
-                    cmd = [
-                        rt.config.ffmpeg_path, "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
-                        "-rtsp_transport", "tcp", "-i", stream_url,
-                        "-t", f"{int(segment_seconds)}",
-                        "-map", "0:v:0", "-map", "0:a?",
-                        "-c:v", "copy", "-c:a", "aac", "-b:a", "96k",
-                    ]
-                    stdin_mode = asyncio.subprocess.DEVNULL
-
-                cmd += [
-                    "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
-                    "-f", "mp4", str(part_path),
-                ]
-                proc = await asyncio.create_subprocess_exec(
-                    *cmd,
-                    stdin=stdin_mode,
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL,
-                    pass_fds=pass_fds,
-                )
-                if aud_r >= 0:
-                    os.close(aud_r)
-                    aud_r = -1
-                if use_relay and v_sub is not None and proc.stdin is not None:
-                    v_task = asyncio.create_task(v_sub.feed(proc.stdin))
-                    if a_sub is not None and aud_w >= 0:
-                        a_task = asyncio.create_task(_feed_fd_from_sub(a_sub, aud_w))
-                        aud_w = -1
-
-                deadline = time.monotonic() + segment_seconds
-                while time.monotonic() < deadline:
-                    if proc.returncode is not None or (v_sub is not None and v_sub.closed):
-                        break
-                    cur_room = enabled_rooms_cache.get(cid)
-                    if not cur_room or not cur_room.get("continuous_record") or not port._camera_active(cam):
-                        break
-                    await asyncio.sleep(1.0)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                LOG.warning("Interview room MP4 recorder error cam=%s: %s", cid, exc)
-            finally:
-                if v_sub is not None:
-                    v_sub.close()
-                if a_sub is not None:
-                    a_sub.close()
-                if aud_r >= 0:
-                    with contextlib.suppress(OSError):
-                        os.close(aud_r)
-                if aud_w >= 0:
-                    with contextlib.suppress(OSError):
-                        os.close(aud_w)
-                if proc is not None and proc.stdin is not None and not proc.stdin.is_closing():
-                    with contextlib.suppress(Exception):
-                        proc.stdin.close()
-                if proc is not None and proc.returncode is None:
-                    with contextlib.suppress(ProcessLookupError):
-                        proc.send_signal(signal.SIGINT)
-                for t in (v_task, a_task):
-                    if t is not None:
-                        with contextlib.suppress(Exception, asyncio.CancelledError):
-                            await asyncio.wait_for(t, timeout=2.0)
-                if proc is not None:
-                    try:
-                        await asyncio.wait_for(proc.wait(), timeout=5.0)
-                    except (TimeoutError, asyncio.CancelledError):
-                        await aiport_flv.terminate_process(proc)
-
-                seg_end_ms = iv_lib.now_ms()
-                if part_path.is_file() and part_path.stat().st_size > 1024:
-                    with contextlib.suppress(OSError):
-                        part_path.replace(final_path)
-                        try:
-                            st_obj.register_recording_segment(
-                                camera_id=cid,
-                                start_ms=seg_start_ms,
-                                end_ms=seg_end_ms,
-                                file_path=final_path,
-                                has_audio=has_audio_track,
-                            )
-                        except Exception as reg_exc:
-                            LOG.debug("Segment DB register error cam=%s: %s", cid, reg_exc)
-                else:
-                    with contextlib.suppress(OSError):
-                        part_path.unlink(missing_ok=True)
-
-    async def _continuous_camera_stt_loop(rt: Any, port: Any, cam: Any, cid: str) -> None:
-        pcm_1s_bytes = 32_000  # 16 kHz * 2 bytes (s16le mono)
-        rms_floor = 180.0
-        while True:
-            room = enabled_rooms_cache.get(cid)
-            if not room or not room.get("continuous_stt") or not port._camera_active(cam):
-                return
-            if not getattr(rt.config.stt, "enabled", True) or not getattr(cam, "audio", True):
-                await asyncio.sleep(10.0)
-                continue
-            relay = port._local_flv_relay(cam)
-            use_relay = bool(relay is not None and relay.running and relay.audio_active)
-            stream_url = str(getattr(cam, "stream_url", "") or "").strip()
-            a_sub = None
-            if use_relay and relay is not None:
-                cand = relay.subscribe_local(video=False, audio=True)
-                if await _wait_sub_initialized(cand, 6.0):
-                    a_sub = cand
-                else:
-                    cand.close()
-                    use_relay = False
-            elif relay is not None and relay.running and getattr(cam, "audio", True):
-                relay.refresh_audio()
-
-            if a_sub is None and not stream_url:
-                await asyncio.sleep(3.0)
-                continue
-
-            proc = None
-            feeder = None
-            buf_chunks: list[bytes] = []
-            buf_start_ms = 0
-            speech_secs = 0
-            quiet_tail_secs = 0
-            preroll: tuple[int, bytes] | None = None
-
-            async def _flush_speech_buffer() -> None:
-                nonlocal buf_chunks, buf_start_ms, speech_secs, quiet_tail_secs
-                if not buf_chunks or speech_secs < 1:
-                    buf_chunks = []
-                    speech_secs = 0
-                    quiet_tail_secs = 0
-                    return
-                pcm_blob = b"".join(buf_chunks)
-                chunk_origin_ms = buf_start_ms
-                buf_chunks = []
-                speech_secs = 0
-                quiet_tail_secs = 0
-
-                st_obj = _get_store()
-                if st_obj is None:
-                    return
-                wav_bytes = _build_wav_bytes_16k(pcm_blob)
-                base_url = str(getattr(rt.config.stt, "base_url", "") or "http://127.0.0.1:8000")
-                model_name = str(getattr(rt.config.stt, "model", "") or "Systran/faster-whisper-large-v3")
-                forced_lang = str(getattr(rt.config.stt, "language", "") or "")
-                api_key = str(getattr(rt.config.stt, "api_key", "") or "")
-
-                try:
-                    loop = asyncio.get_running_loop()
-                    resp = await loop.run_in_executor(
-                        None,
-                        lambda: _post_whisper_verbose_json(
-                            base_url=base_url,
-                            model=model_name,
-                            wav_bytes=wav_bytes,
-                            language=forced_lang,
-                            api_key=api_key,
-                        ),
-                    )
-                    if not isinstance(resp, dict):
-                        return
-                    det_lang = str(resp.get("language") or forced_lang or "").strip()
-                    raw_segs = resp.get("segments")
-                    anchored: list[dict[str, Any]] = []
-                    if isinstance(raw_segs, list) and raw_segs:
-                        for seg in raw_segs:
-                            if not isinstance(seg, dict):
-                                continue
-                            txt = str(seg.get("text") or "").strip()
-                            if not txt:
-                                continue
-                            s_off = max(0, int(round(float(seg.get("start") or 0.0) * 1000)))
-                            e_off = max(s_off + 400, int(round(float(seg.get("end") or (s_off / 1000.0 + 1.0)) * 1000)))
-                            anchored.append({
-                                "start_ms": chunk_origin_ms + s_off,
-                                "end_ms": chunk_origin_ms + e_off,
-                                "language": det_lang,
-                                "text": txt,
-                            })
-                    elif isinstance(resp.get("text"), str) and resp["text"].strip():
-                        dur_ms = int(len(pcm_blob) / 32)
-                        anchored.append({
-                            "start_ms": chunk_origin_ms,
-                            "end_ms": chunk_origin_ms + max(1000, dur_ms),
-                            "language": det_lang,
-                            "text": resp["text"].strip(),
-                        })
-                    if anchored:
-                        await loop.run_in_executor(
-                            None,
-                            lambda: st_obj.add_transcript_segments(
-                                cid,
-                                anchored,
-                                source="continuous",
-                                default_language=det_lang,
-                            ),
-                        )
-                except Exception as exc:
-                    LOG.debug("Interview continuous STT chunk failed cam=%s: %s", cid, exc)
-
-            try:
-                in_args = (
-                    ["-f", "flv", "-i", "pipe:0"]
-                    if a_sub is not None
-                    else ["-rtsp_transport", "tcp", "-i", stream_url]
-                )
-                proc = await asyncio.create_subprocess_exec(
-                    rt.config.ffmpeg_path, "-nostdin", "-hide_banner", "-loglevel", "error",
-                    *in_args,
-                    "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1",
-                    stdin=asyncio.subprocess.PIPE if a_sub is not None else asyncio.subprocess.DEVNULL,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.DEVNULL,
-                )
-                assert proc.stdout is not None
-                if a_sub is not None and proc.stdin is not None:
-                    feeder = asyncio.create_task(a_sub.feed(proc.stdin))
-
-                while True:
-                    cur_room = enabled_rooms_cache.get(cid)
-                    if not cur_room or not cur_room.get("continuous_stt") or not port._camera_active(cam):
-                        await _flush_speech_buffer()
-                        break
-                    try:
-                        pcm = await asyncio.wait_for(proc.stdout.readexactly(pcm_1s_bytes), timeout=25.0)
-                    except (asyncio.IncompleteReadError, TimeoutError):
-                        await _flush_speech_buffer()
-                        break
-
-                    slice_start_ms = iv_lib.now_ms() - 1000
-                    rms = _pcm_rms_s16le(pcm)
-                    is_speech = rms >= rms_floor
-
-                    if not buf_chunks:
-                        if not is_speech:
-                            preroll = (slice_start_ms, pcm)
-                            continue
-                        if preroll is not None and slice_start_ms - preroll[0] <= 2500:
-                            buf_start_ms = preroll[0]
-                            buf_chunks.append(preroll[1])
-                        else:
-                            buf_start_ms = slice_start_ms
-                        preroll = None
-
-                    buf_chunks.append(pcm)
-                    if is_speech:
-                        speech_secs += 1
-                        quiet_tail_secs = 0
-                    else:
-                        quiet_tail_secs += 1
-
-                    total_secs = len(buf_chunks)
-                    if total_secs >= 60 or (total_secs >= 12 and speech_secs >= 1 and quiet_tail_secs >= 3):
-                        await _flush_speech_buffer()
-            except asyncio.CancelledError:
-                with contextlib.suppress(Exception):
-                    await _flush_speech_buffer()
-                raise
-            except Exception as exc:
-                LOG.debug("Interview continuous STT loop error cam=%s: %s", cid, exc)
-            finally:
-                if a_sub is not None:
-                    a_sub.close()
-                if feeder is not None:
-                    feeder.cancel()
-                    with contextlib.suppress(Exception, asyncio.CancelledError):
-                        await feeder
-                await aiport_flv.terminate_process(proc)
-
-    async def _interview_supervisor_loop(rt: Any) -> None:
-        rec_tasks: dict[str, asyncio.Task[None]] = {}
-        stt_tasks: dict[str, asyncio.Task[None]] = {}
-        try:
-            while True:
-                st_obj = _get_store()
-                if st_obj is not None:
-                    try:
-                        loop = asyncio.get_running_loop()
-                        rooms = await loop.run_in_executor(None, lambda: st_obj.list_rooms(enabled_only=True))
-                        enabled_rooms_cache.clear()
-                        for r in rooms:
-                            enabled_rooms_cache[iv_lib.normalize_camera_id(str(r["camera_id"]))] = r
-                    except Exception as exc:
-                        LOG.debug("Interview room refresh failed: %s", exc)
-
-                live_cams: dict[str, tuple[Any, Any]] = {}
-                for port in _all_aiports():
-                    for raw_cid, cam in list((getattr(port, "_cameras", None) or {}).items()):
-                        if port._camera_active(cam):
-                            live_cams[iv_lib.normalize_camera_id(str(raw_cid))] = (port, cam)
-
-                for cid in list(rec_tasks):
-                    t = rec_tasks[cid]
-                    room = enabled_rooms_cache.get(cid)
-                    if t.done() or not room or not room.get("continuous_record") or cid not in live_cams:
-                        if not t.done():
-                            t.cancel()
-                            with contextlib.suppress(Exception, asyncio.CancelledError):
-                                await t
-                        rec_tasks.pop(cid, None)
-
-                for cid in list(stt_tasks):
-                    t = stt_tasks[cid]
-                    room = enabled_rooms_cache.get(cid)
-                    if t.done() or not room or not room.get("continuous_stt") or cid not in live_cams:
-                        if not t.done():
-                            t.cancel()
-                            with contextlib.suppress(Exception, asyncio.CancelledError):
-                                await t
-                        stt_tasks.pop(cid, None)
-
-                for cid, room in list(enabled_rooms_cache.items()):
-                    if cid not in live_cams:
-                        continue
-                    port, cam = live_cams[cid]
-                    if room.get("continuous_record") and cid not in rec_tasks:
-                        LOG.info("Starting consented Interview Room lossless MP4 recorder for cam=%s (%s)", cid, room.get("room_name"))
-                        rec_tasks[cid] = asyncio.create_task(
-                            _record_camera_mp4_loop(rt, port, cam, cid),
-                            name=f"interview-rec-{cid}",
-                        )
-                    if room.get("continuous_stt") and cid not in stt_tasks:
-                        LOG.info("Starting consented Interview Room continuous Whisper Large-v3 STT for cam=%s (%s)", cid, room.get("room_name"))
-                        stt_tasks[cid] = asyncio.create_task(
-                            _continuous_camera_stt_loop(rt, port, cam, cid),
-                            name=f"interview-stt-{cid}",
-                        )
-
-                await asyncio.sleep(8.0)
-        except asyncio.CancelledError:
-            all_tasks = [*rec_tasks.values(), *stt_tasks.values()]
-            for t in all_tasks:
-                t.cancel()
-            if all_tasks:
-                await asyncio.gather(*all_tasks, return_exceptions=True)
-            raise
 
     prev_start = app.KeystoneRuntime.start
     prev_stop = app.KeystoneRuntime.stop
@@ -1277,18 +748,8 @@ def _register_interview_room_capture() -> None:
         active_runtime_box.clear()
         active_runtime_box.append(self)
         await prev_start(self)
-        self._interview_supervisor_task = asyncio.create_task(
-            _interview_supervisor_loop(self),
-            name="keystone-interview-supervisor",
-        )
 
     async def _interview_runtime_stop(self: Any) -> None:
-        sup = getattr(self, "_interview_supervisor_task", None)
-        self._interview_supervisor_task = None
-        if sup is not None:
-            sup.cancel()
-            with contextlib.suppress(Exception, asyncio.CancelledError):
-                await sup
         active_runtime_box.clear()
         await prev_stop(self)
 
