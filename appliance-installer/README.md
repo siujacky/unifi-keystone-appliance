@@ -108,24 +108,24 @@ Plug any **4:3 (`80x25+`)** or **16:9 (`120x34+`..`320x90`)** monitor and USB ke
     2. **Network:** Hostname, NIC selector, DHCP vs Static IPv4 (CIDR, Gateway, DNS; see section 7), UFW auto-scope, SSH `:22` & LAN Web UI `:8088`
     3. **GPUs:** `nvidia_rs` driver telemetry, Auto vs Manual GPU UUID pinning (`Keystone`, `Whisper`, `Ollama`, `2nd AI Port`), NVDEC mode
     4. **Detectors:** Object detector (`dfine_x`/`yolox_x`), FPS, thresholds, crops, Package (`x_fp16`), Face (`scrfd_10g`), GFPGAN/RealESRGAN, LPR + Known Vehicles, Silero VAD & YAMNet
-    5. **STT & LLM:** Whisper (`large-v3` / `turbo` / `base`), language, precision; Vision-LLM (`ollama` / `openai-compatible` / `disabled`, `qwen3.5:9b`/`4b`), CLIP `fp16` & Retroactive backfill, **Consented Interview Room Report Portal (`:8090`)** toggle & default summary language (`bilingual` / `en` / `zh-HK`)
+    5. **STT & LLM:** Whisper (`large-v3` / `turbo` / `base`), language, precision; Vision-LLM (`ollama` / `openai-compatible` / `disabled`, `qwen3.5:9b`/`4b`), CLIP `fp16` & Retroactive backfill, **Interview Room Report Portal (`:8090`)** toggle & summary language (`en` default; raw speech auto-detects 100+ languages)
     6. **Models:** On-disk readiness table + 1-key model download/repair & `ollama pull` inside `tty1`
     7. **USB/Reset:** 1-key Backup `11 KB` Protect Adoption Identity to USB, Restore from USB, or Factory-Reset Pairing
     8. **Security/Logs:** Set/Clear PBKDF2 `tty1` Admin PIN, Power-Button hold seconds & live audio test, scrollable Keystone & `nvidia_rs` kernel log viewers.
 
 ---
 
-## 4b. Per-Camera Transcript & `15m → 1h` Report Portal (`http://<appliance-ip>:8090`) & `keystone-interview-ctl`
+## 4b. Per-Camera Zoom Timeline (`Hourly → 15m → Raw Script`) & Report Portal (`http://<appliance-ip>:8090`)
 
-Every installed appliance also runs **`keystone-interview.service`** (`http://<appliance-ip>:8090`, protected by your `tty1` Admin PIN or a dedicated Portal PIN/password):
+Every installed appliance also runs **`keystone-interview.service`** (`http://<appliance-ip>:8090`, clean English UI protected by your `tty1` Admin PIN or a dedicated Portal PIN/password):
 
-* **Zero Extra Video Processes / Zero MP4 Duplication:** Video stays on your UniFi Protect DVR. Whenever Keystone transcribes speech or detects actions/faces on any camera, `sitecustomize.py` passively copies the full untruncated transcript segments and action events into `state/interview/interview_room.sqlite3`.
-* **Hierarchical `15-Minute` → `1-Hour` Rollup:** Every 15 minutes (`:00`, `:15`, `:30`, `:45`), active camera windows are summarized via local `Ollama qwen3.5:9b` into `summaries_15m`; every hour (`:00`), `summaries_1h` is synthesized **directly from that hour's 15-minute summaries**.
-* **Daily & Ad-Hoc Participant Transcript Copies (`/daily` & `/adhoc`):** View or print (`Save as PDF`) daily `15-minute` and `1-hour` management reports, or generate custom time-range **Participant Transcript Copies** (`Interview-Record.html` printable PDF + `Transcript.txt` + `Subtitles.srt`).
+* **100-Language Auto-Detected Speech → English `15m → 1h` Summaries:** Video stays on your UniFi Protect DVR (`0` extra video processes, `0` MP4 duplication). Whisper Large-v3 auto-detects whatever language is spoken for the raw verbatim script, while `Ollama qwen3.5:9b` summarizes every active **15-minute** window in **English** (`summaries_15m`) and rolls up every **1-hour** summary **directly from those 15-minute summaries** (`summaries_1h`).
+* **Interactive Per-Camera 3-Level Zoom Timeline (`/timeline`):** Default view displays each camera as a **24-hour timeline** showing **Hourly** summaries; zoom in (mouse wheel over the 24h bar, click a block, or zoom slider) to reveal **15-Minute** summaries, and zoom in further to read the **Raw Verbatim Script**.
+* **Daily & Ad-Hoc Participant Transcript Copies (`/daily` & `/adhoc`):** Print (`Save as PDF`) daily `15-minute` and `1-hour` management reports, or generate custom time-range **Participant Transcript Copies** (`Interview-Record.html` printable PDF + `Transcript.txt` + `Subtitles.srt`).
 * **Headless CLI (`keystone-interview-ctl`):**
   ```bash
   sudo keystone-interview-ctl rooms
-  sudo keystone-interview-ctl label-room <CAMERA_ID> --name "Interview Room 1" --lang bilingual
+  sudo keystone-interview-ctl label-room <CAMERA_ID> --name "Interview Room 1"
   sudo keystone-interview-ctl rollup --hours 24
   sudo keystone-interview-ctl daily --bucket both
   sudo keystone-interview-ctl adhoc --camera <CAMERA_ID> --start "2026-12-27 14:00" --end "2026-12-27 15:00" --parties "Party A, Party B"

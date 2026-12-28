@@ -52,10 +52,10 @@ class InterviewStoreTests(unittest.TestCase):
             "aa:bb:cc:11:22:33",
             room_name="Interview Room A",
             enabled=True,
-            summary_lang="bilingual",
             protect_camera_id="0123456789abcdef01234567",
         )
         self.assertEqual(room["camera_id"], "AABBCC112233")
+        self.assertEqual(room["summary_lang"], "en")
         self.assertEqual(room["protect_camera_id"], "0123456789ABCDEF01234567")
 
         # Prove >500-char speech transcripts are stored completely untruncated (fixing worker.py [:500])
@@ -163,7 +163,7 @@ class Hierarchical15mTo1hRollupTests(unittest.TestCase):
         self.root = Path(self._td.name)
         self.paths = iv_lib.resolve_interview_paths(keystone_dir=self.root / "keystone")
         self.store = iv_lib.InterviewStore(self.paths)
-        self.store.upsert_room("CAM01", room_name="Interview Room 1", enabled=True, summary_lang="bilingual")
+        self.store.upsert_room("CAM01", room_name="Interview Room 1", enabled=True)
 
     def tearDown(self) -> None:
         self._td.cleanup()
@@ -248,12 +248,25 @@ class Hierarchical15mTo1hRollupTests(unittest.TestCase):
             title="Consultation #88",
             llm_fn=tracking_llm,
         )
+        self.assertEqual(adhoc["summary_lang"], "en")
         zip_out = self.paths.interview_dir / adhoc["zip_rel_path"]
         with zipfile.ZipFile(zip_out, "r") as zf:
             self.assertEqual(
                 set(zf.namelist()),
                 {"Interview-Record.html", "Interview-Record.md", "Transcript.txt", "Subtitles.srt"},
             )
+
+        # Per-camera 3-tier semantic zoom payload: Level 1 Hourly -> Level 2 15-Min -> Level 3 Raw Script
+        tl = iv_lib.build_day_timeline_payload(self.store, date_str=day, camera_id="CAM01")
+        self.assertEqual(tl["summary_lang"], "en")
+        self.assertEqual(len(tl["cameras"]), 1)
+        cam_tl = tl["cameras"][0]
+        self.assertEqual(len(cam_tl["hourly"]), 1)
+        self.assertEqual(len(cam_tl["slots_15m"]), 2)
+        self.assertEqual(len(cam_tl["raw_script"]), 3)  # 1 action + 2 raw speech lines (en + yue preserved)
+        raw_texts = [x["text"] for x in cam_tl["raw_script"] if x["entry_type"] == "speech"]
+        self.assertIn(raw_sent_1, raw_texts)
+        self.assertIn(raw_sent_2, raw_texts)
 
 
 class PortalHttpAndCliTests(unittest.TestCase):
@@ -296,10 +309,19 @@ class PortalHttpAndCliTests(unittest.TestCase):
 
         setup_data = urllib.parse.urlencode({"pin": "4321", "pin_confirm": "4321"}).encode("utf-8")
         with opener.open(urllib.request.Request(f"{self.base}/setup-pin", data=setup_data, method="POST"), timeout=5) as r:
-            daily_page = r.read().decode("utf-8")
-        m_csrf = re.search(r'name="csrf_token" value="([^"]+)"', daily_page)
+            tl_page = r.read().decode("utf-8")
+        # Default landing page after login is the Per-Camera 3-Level Zoom Timeline (Hourly -> 15-Min -> Raw Script)
+        self.assertIn("1 · Hourly (Default)", tl_page)
+        self.assertIn("2 · 15-Min", tl_page)
+        self.assertIn("3 · Raw Script", tl_page)
+        m_csrf = re.search(r'name="csrf_token" value="([^"]+)"', tl_page)
         self.assertIsNotNone(m_csrf)
         csrf = m_csrf.group(1)
+
+        with opener.open(f"{self.base}/api/timeline", timeout=5) as r:
+            api_tl = json.loads(r.read().decode("utf-8"))
+        self.assertEqual(api_tl["summary_lang"], "en")
+        self.assertIn("cameras", api_tl)
 
         bad_post = urllib.parse.urlencode({"camera_id": "CAM99", "enabled": "1"}).encode("utf-8")
         with self.assertRaises(urllib.error.HTTPError) as ctx:
@@ -312,7 +334,6 @@ class PortalHttpAndCliTests(unittest.TestCase):
             "date": "2026-12-27",
             "camera": "ALL",
             "bucket": "60",
-            "lang": "bilingual",
         }).encode("utf-8")
         with opener.open(urllib.request.Request(f"{self.base}/daily/generate", data=gen_post, method="POST"), timeout=5) as r:
             daily_html = r.read().decode("utf-8")

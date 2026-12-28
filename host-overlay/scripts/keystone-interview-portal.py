@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Consented Interview Room LAN Web Portal (:8090) & Hierarchical 15m -> 1h Summary Scheduler.
+"""Per-Camera Interactive Zoom Timeline (Hourly -> 15-Min -> Raw Script) & Report Web Portal (:8090).
 
-Video remains on the UniFi Protect DVR (zero duplicate MP4 storage on this server).
-Every 15 minutes active camera transcripts/actions are summarized into `summaries_15m`,
-and every hour `summaries_1h` is synthesized directly from that hour's 15-minute summaries.
+- Raw speech transcripts preserve whatever language is spoken (auto-detected across 100+ languages by Whisper Large-v3).
+- Every 15-minute summary and 1-hour rollup (synthesized from the 15-minute summaries) is generated in English.
+- Video remains on the UniFi Protect DVR (zero duplicate MP4 storage or extra video processes).
 """
 
 from __future__ import annotations
@@ -125,10 +125,11 @@ def _portal_shell_html(
     nav_html = ""
     if authenticated:
         tabs = [
-            ("daily", "/daily", "Daily Reports (15m → 1h) · 每日管理報告"),
-            ("adhoc", "/adhoc", "Ad-Hoc & Transcript Copy · 自訂時段及副本"),
-            ("live", "/live", "Live Transcripts & Parties · 即時對話與訪客"),
-            ("settings", "/settings", "Cameras & Schedule · 鏡頭與排程設定"),
+            ("timeline", "/timeline", "Camera Timeline (Hourly → 15m → Raw)"),
+            ("daily", "/daily", "Daily Reports"),
+            ("adhoc", "/adhoc", "Ad-Hoc & Participant Copy"),
+            ("live", "/live", "Parties & Notes"),
+            ("settings", "/settings", "Cameras & Schedule"),
         ]
         links = "".join(
             f'<a class="nav-link{" active" if key == active_nav else ""}" href="{href}">{esc(label)}</a>'
@@ -136,11 +137,11 @@ def _portal_shell_html(
         )
         nav_html = f"""
         <nav class="topbar">
-          <div class="brand">Keystone Transcript &amp; Action Report Portal <span>每15分鐘摘要 → 每小時匯總報告系統</span></div>
+          <div class="brand">Keystone Interview &amp; Transcript Portal <span>Auto-Language STT · English 15m → 1h Reports</span></div>
           <div class="nav-links">{links}</div>
           <form method="post" action="/logout" style="margin:0">
             <input type="hidden" name="csrf_token" value="{esc(csrf_token)}"/>
-            <button type="submit" class="btn-ghost">Lock / 登出</button>
+            <button type="submit" class="btn-ghost">Sign Out</button>
           </form>
         </nav>
         """
@@ -166,29 +167,29 @@ def _portal_shell_html(
   * {{ box-sizing: border-box; }}
   body {{
     margin: 0; background: var(--bg); color: var(--ink);
-    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Noto Sans CJK HK", "PingFang HK", "Microsoft JhengHei", "Segoe UI", sans-serif;
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans", sans-serif;
   }}
   .topbar {{
     background: #0f172a; color: #fff; padding: 12px 22px;
     display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
   }}
   .brand {{ font-weight: 700; font-size: 16px; }}
-  .brand span {{ color: #93c5fd; font-weight: 500; font-size: 13px; margin-left: 6px; }}
+  .brand span {{ color: #93c5fd; font-weight: 500; font-size: 12.5px; margin-left: 8px; }}
   .nav-links {{ display: flex; gap: 6px; flex-wrap: wrap; }}
   .nav-link {{
     color: #cbd5e1; text-decoration: none; padding: 7px 12px; border-radius: 6px; font-weight: 600; font-size: 13px;
   }}
   .nav-link:hover {{ background: #1e293b; color: #fff; }}
   .nav-link.active {{ background: #2563eb; color: #fff; }}
-  .wrap {{ max-width: 1220px; margin: 20px auto; padding: 0 18px 40px; }}
-  .card {{ background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 18px 20px; margin-bottom: 18px; }}
-  .card h2 {{ margin: 0 0 12px; font-size: 17px; color: var(--brand); }}
+  .wrap {{ max-width: 1260px; margin: 18px auto; padding: 0 18px 44px; }}
+  .card {{ background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px 20px; margin-bottom: 16px; }}
+  .card h2 {{ margin: 0 0 10px; font-size: 17px; color: var(--brand); }}
   .card h3 {{ margin: 0 0 8px; font-size: 15px; }}
   .alert {{ padding: 10px 14px; border-radius: 8px; margin-bottom: 14px; font-weight: 600; }}
   .alert.ok {{ background: var(--ok-bg); color: var(--ok-ink); border: 1px solid #86efac; }}
   .alert.err {{ background: var(--err-bg); color: var(--err-ink); border: 1px solid #fca5a5; }}
   .row {{ display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-end; }}
-  .field {{ display: flex; flex-direction: column; gap: 4px; min-width: 170px; flex: 1; }}
+  .field {{ display: flex; flex-direction: column; gap: 4px; min-width: 160px; flex: 1; }}
   .field label {{ font-size: 12.5px; font-weight: 600; color: #334155; }}
   input[type=text], input[type=password], input[type=date], input[type=time], input[type=datetime-local], input[type=number], select, textarea {{
     padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; font: inherit; background: #fff; color: var(--ink);
@@ -201,9 +202,11 @@ def _portal_shell_html(
   .btn.sec {{ background: #e2e8f0; color: #0f172a; }}
   .btn.sec:hover {{ background: #cbd5e1; }}
   .btn.green {{ background: #15803d; }}
+  .btn.sm {{ padding: 5px 10px; font-size: 12px; }}
   .btn-ghost {{ background: transparent; border: 1px solid #475569; color: #e2e8f0; border-radius: 6px; padding: 6px 11px; cursor: pointer; font-size: 12.5px; }}
-  .pills {{ display: inline-flex; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; }}
-  .pill {{ padding: 7px 13px; text-decoration: none; color: var(--ink); background: #fff; font-weight: 600; font-size: 13px; }}
+  .pills {{ display: inline-flex; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; background: #fff; }}
+  .pill {{ padding: 7px 13px; text-decoration: none; color: var(--ink); background: #fff; font-weight: 600; font-size: 13px; border: 0; cursor: pointer; }}
+  .pill:hover {{ background: #f1f5f9; }}
   .pill.active {{ background: var(--brand); color: #fff; }}
   table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
   th, td {{ border-bottom: 1px solid #e2e8f0; padding: 9px 10px; text-align: left; vertical-align: top; }}
@@ -212,10 +215,73 @@ def _portal_shell_html(
   .tag.on {{ background: #dcfce7; color: #166534; }}
   .tag.off {{ background: #f1f5f9; color: #64748b; }}
   .tag.party {{ background: #dbeafe; color: #1e40af; }}
+  .tag.speech {{ background: #d1fae5; color: #065f46; }}
   .muted {{ color: var(--muted); font-size: 12.5px; }}
   .exec-pre {{ white-space: pre-wrap; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 12px 14px; }}
   .login-box {{ max-width: 440px; margin: 64px auto; }}
   code {{ background: #f1f5f9; padding: 1px 5px; border-radius: 4px; font-size: 12px; }}
+
+  /* Interactive 3-Level Zoom Timeline Styles */
+  .sticky-zoom {{
+    position: sticky; top: 0; z-index: 20;
+    background: rgba(255, 255, 255, 0.96); backdrop-filter: blur(6px);
+    border: 1px solid var(--line); border-radius: 10px; padding: 12px 16px; margin-bottom: 16px;
+    box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06);
+  }}
+  .date-chips {{ display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }}
+  .date-chip {{
+    font-size: 12px; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--line);
+    background: #f8fafc; color: #334155; text-decoration: none; font-weight: 600;
+  }}
+  .date-chip.active {{ background: #dbeafe; border-color: #2563eb; color: #1e40af; }}
+  .cam-lane {{ border: 1px solid var(--line); border-radius: 10px; background: #fff; padding: 14px 18px; margin-bottom: 16px; }}
+  .cam-head {{ display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }}
+  .cam-title {{ font-size: 16px; font-weight: 700; color: var(--brand); }}
+  .ruler-wrap {{
+    background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 8px 10px 6px;
+    margin-bottom: 12px; user-select: none;
+  }}
+  .ruler-track {{
+    display: grid; grid-template-columns: repeat(96, 1fr); gap: 1px; height: 24px;
+    border-radius: 4px; overflow: hidden; background: #e2e8f0; cursor: zoom-in;
+  }}
+  .q-cell {{ background: #f1f5f9; transition: transform 0.08s ease, background 0.12s; position: relative; }}
+  .q-cell.has-action {{ background: #93c5fd; }}
+  .q-cell.has-speech {{ background: #059669; }}
+  .q-cell.in-focus {{ box-shadow: inset 0 0 0 2px #1e3a8a; }}
+  .q-cell:hover {{ filter: brightness(0.88); }}
+  .ruler-hours {{
+    display: grid; grid-template-columns: repeat(24, 1fr); font-size: 10.5px; color: #64748b;
+    margin-top: 4px; font-variant-numeric: tabular-nums;
+  }}
+  .tl-spine {{ position: relative; padding-left: 18px; border-left: 2px solid #cbd5e1; margin-left: 6px; display: flex; flex-direction: column; gap: 10px; }}
+  .tl-node {{
+    position: relative; border: 1px solid #e2e8f0; border-radius: 8px; padding: 11px 14px; background: #fff;
+    transition: border-color 0.12s, box-shadow 0.12s;
+  }}
+  .tl-node.clickable {{ cursor: zoom-in; }}
+  .tl-node.clickable:hover {{ border-color: #2563eb; box-shadow: 0 2px 6px rgba(37, 99, 235, 0.1); }}
+  .tl-node::before {{
+    content: ""; position: absolute; left: -24px; top: 15px; width: 10px; height: 10px;
+    border-radius: 50%; background: #2563eb; border: 2px solid #fff; box-shadow: 0 0 0 1px #2563eb;
+  }}
+  .tl-node.has-speech::before {{ background: #059669; box-shadow: 0 0 0 1px #059669; }}
+  .tl-node-head {{ display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 5px; }}
+  .tl-time {{ font-weight: 700; font-size: 14px; color: #0f172a; font-variant-numeric: tabular-nums; }}
+  .tl-topics {{ margin: 4px 0 0; padding-left: 18px; }}
+  .tl-topics li {{ margin-bottom: 2px; }}
+  .tl-hint {{ font-size: 11.5px; color: #2563eb; font-weight: 600; }}
+  .raw-line {{
+    display: flex; gap: 10px; align-items: baseline; padding: 6px 10px; border-radius: 6px;
+    font-size: 13.5px; border-left: 3px solid #cbd5e1; background: #f8fafc;
+  }}
+  .raw-line.speech {{ background: #ecfdf5; border-left-color: #059669; }}
+  .raw-line.action {{ background: #f8fafc; border-left-color: #64748b; color: #334155; font-size: 12.5px; }}
+  .raw-ts {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: #475569; flex-shrink: 0; }}
+  .focus-bar {{
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 6px; padding: 6px 10px; margin-bottom: 10px; font-size: 12.5px;
+  }}
 </style>
 </head>
 <body>
@@ -259,7 +325,6 @@ class InterviewPortalApp:
             self._scheduler_thread = None
 
     def _scheduler_loop(self) -> None:
-        # One-time initial sync from Keystone's activity.sqlite3 if transcript DB is brand new
         try:
             with contextlib.closing(self.store._connect()) as conn:
                 cnt = int(conn.execute("SELECT COUNT(*) FROM transcript_segments").fetchone()[0])
@@ -278,26 +343,26 @@ class InterviewPortalApp:
                 cur_ms = iv_lib.now_ms()
                 cur_15m_boundary = iv_lib.floor_slot_ms(cur_ms, iv_lib.SLOT_15M_MS)
 
-                # 1. Every 15-minute boundary (:00, :15, :30, :45): compute 15-min summaries,
-                #    and at every :00 hour boundary roll up the 1-hour summary from those 15-min summaries!
                 if st.get("rollup_auto_enabled", "1") == "1" and cur_15m_boundary != last_checked_15m_slot:
-                    stats = iv_lib.run_periodic_rollups(self.store, lookback_hours=6, up_to_ms=cur_ms, llm_fn=self.llm_fn)
+                    stats = iv_lib.run_periodic_rollups(
+                        self.store, lookback_hours=6, up_to_ms=cur_ms, summary_lang="en", llm_fn=self.llm_fn
+                    )
                     last_checked_15m_slot = cur_15m_boundary
                     if stats["slots_15m"] or stats["slots_1h"]:
-                        LOG.info("Periodic summary rollup active: %d x 15m slots, %d x 1h rollups",
+                        LOG.info("Periodic English summary rollup: %d x 15m slots -> %d x 1h rollups",
                                  stats["slots_15m"], stats["slots_1h"])
 
-                # 2. Daily report assembly at configured daily_report_time (default 23:55)
                 if st.get("daily_auto_enabled", "1") != "1":
                     continue
                 target_hhmm = st.get("daily_report_time", "23:55").strip() or "23:55"
                 now_local = dt.datetime.now().astimezone()
                 today = now_local.strftime("%Y-%m-%d")
                 if now_local.strftime("%H:%M") >= target_hhmm and st.get("last_daily_run_date") != today:
-                    LOG.info("Generating scheduled daily 15-min & 1-hour management reports for %s", today)
+                    LOG.info("Generating scheduled daily 15-min & 1-hour English management reports for %s", today)
                     for bucket in (60, 15):
                         iv_lib.generate_daily_report(
-                            self.store, date_str=today, bucket_minutes=bucket, camera_id="ALL", llm_fn=self.llm_fn
+                            self.store, date_str=today, bucket_minutes=bucket, camera_id="ALL",
+                            summary_lang="en", llm_fn=self.llm_fn,
                         )
                         for cam in iv_lib.discover_cameras(self.store):
                             if cam["enabled"] and (cam["transcript_count"] > 0 or cam["event_count"] > 0):
@@ -306,11 +371,333 @@ class InterviewPortalApp:
                                     date_str=today,
                                     bucket_minutes=bucket,
                                     camera_id=str(cam["camera_id"]),
+                                    summary_lang="en",
                                     llm_fn=self.llm_fn,
                                 )
                     self.store.set_settings({"last_daily_run_date": today})
             except Exception as exc:
                 LOG.warning("Interview scheduler tick error: %s", exc)
+
+
+_TIMELINE_JS = r"""
+(function() {
+  const rawEl = document.getElementById("timeline-payload");
+  if (!rawEl) return;
+  const DATA = JSON.parse(rawEl.textContent);
+  const container = document.getElementById("camera-lanes");
+  const globalSlider = document.getElementById("global-zoom-slider");
+  const globalPills = document.querySelectorAll("[data-global-zoom]");
+  const hideIdleChk = document.getElementById("hide-idle-cams");
+  const rawSpeechOnlyChk = document.getElementById("raw-speech-only");
+
+  const LEVEL_NAMES = {1: "Hourly", 2: "15-Min", 3: "Raw Script"};
+  // Per-camera state: { zoom: 1|2|3, focusHour: null|0..23, focusQuarter: null|0..95 }
+  const camState = {};
+  let globalZoom = 1;
+
+  for (const cam of DATA.cameras) {
+    camState[cam.camera_id] = { zoom: 1, focusHour: null, focusQuarter: null };
+  }
+
+  function esc(s) {
+    const d = document.createElement("div");
+    d.textContent = s == null ? "" : String(s);
+    return d.innerHTML;
+  }
+
+  function pad2(n) { return String(n).padStart(2, "0"); }
+
+  function quarterRangeLabel(q) {
+    const h = Math.floor(q / 4), m = (q % 4) * 15;
+    const endMin = m + 15;
+    const eh = endMin === 60 ? h + 1 : h;
+    const em = endMin === 60 ? 0 : endMin;
+    return pad2(h) + ":" + pad2(m) + " – " + pad2(eh) + ":" + pad2(em);
+  }
+
+  function hourRangeLabel(h) {
+    return pad2(h) + ":00 – " + pad2(h + 1) + ":00";
+  }
+
+  function adhocUrlFor(cam, st) {
+    let startHHMM = "00:00", endHHMM = "23:59";
+    if (st.focusQuarter !== null) {
+      const h = Math.floor(st.focusQuarter / 4), m = (st.focusQuarter % 4) * 15;
+      const endTotal = h * 60 + m + 15;
+      startHHMM = pad2(h) + ":" + pad2(m);
+      endHHMM = endTotal >= 1440 ? "23:59" : (pad2(Math.floor(endTotal / 60)) + ":" + pad2(endTotal % 60));
+    } else if (st.focusHour !== null) {
+      startHHMM = pad2(st.focusHour) + ":00";
+      endHHMM = st.focusHour >= 23 ? "23:59" : (pad2(st.focusHour + 1) + ":00");
+    }
+    const params = new URLSearchParams({
+      camera: cam.camera_id,
+      start_dt: DATA.date + "T" + startHHMM,
+      end_dt: DATA.date + "T" + endHHMM,
+      bucket: st.zoom === 1 ? "60" : (st.zoom === 2 ? "15" : "0")
+    });
+    return "/adhoc?" + params.toString();
+  }
+
+  function setGlobalZoom(z) {
+    globalZoom = Math.max(1, Math.min(3, Number(z) || 1));
+    if (globalSlider) globalSlider.value = String(globalZoom);
+    globalPills.forEach(btn => {
+      btn.classList.toggle("active", Number(btn.dataset.globalZoom) === globalZoom);
+    });
+    for (const cid of Object.keys(camState)) {
+      camState[cid].zoom = globalZoom;
+      if (globalZoom === 1) {
+        camState[cid].focusHour = null;
+        camState[cid].focusQuarter = null;
+      } else if (globalZoom === 2) {
+        camState[cid].focusQuarter = null;
+      }
+    }
+    renderAll();
+  }
+
+  function zoomCamera(cid, newZoom, anchorHour, anchorQuarter) {
+    const st = camState[cid];
+    if (!st) return;
+    const clamped = Math.max(1, Math.min(3, newZoom));
+    st.zoom = clamped;
+    if (clamped === 1) {
+      st.focusHour = null;
+      st.focusQuarter = null;
+    } else if (clamped === 2) {
+      if (anchorHour !== undefined && anchorHour !== null) st.focusHour = anchorHour;
+      st.focusQuarter = null;
+    } else if (clamped === 3) {
+      if (anchorQuarter !== undefined && anchorQuarter !== null) {
+        st.focusQuarter = anchorQuarter;
+        st.focusHour = Math.floor(anchorQuarter / 4);
+      } else if (anchorHour !== undefined && anchorHour !== null) {
+        st.focusHour = anchorHour;
+      }
+    }
+    renderAll();
+  }
+
+  function renderCameraLane(cam) {
+    const st = camState[cam.camera_id];
+    const qMap = {};
+    for (const s15 of cam.slots_15m) {
+      qMap[s15.quarter_index] = s15;
+    }
+
+    // 1. 96-quarter (24h) visual ruler
+    let cellsHtml = "";
+    for (let q = 0; q < 96; q++) {
+      const slot = qMap[q];
+      const h = Math.floor(q / 4);
+      let cls = "q-cell";
+      if (slot) {
+        cls += slot.transcript_count > 0 ? " has-speech" : " has-action";
+      }
+      const inFocus = (st.focusQuarter !== null && st.focusQuarter === q) ||
+                      (st.focusQuarter === null && st.focusHour !== null && st.focusHour === h);
+      if (inFocus) cls += " in-focus";
+      const tip = quarterRangeLabel(q) + (slot ? (" · " + slot.transcript_count + " speech, " + slot.event_count + " actions") : " · idle");
+      cellsHtml += '<div class="' + cls + '" data-q="' + q + '" title="' + esc(tip) + '"></div>';
+    }
+    let hoursLabels = "";
+    for (let h = 0; h < 24; h++) {
+      hoursLabels += "<span>" + (h % 2 === 0 ? pad2(h) : "") + "</span>";
+    }
+
+    // 2. Focus breadcrumb bar when zoomed or filtered
+    let focusHtml = "";
+    if (st.zoom > 1 || st.focusHour !== null || st.focusQuarter !== null) {
+      let scopeTxt = "Full 24h Day";
+      if (st.focusQuarter !== null) scopeTxt = quarterRangeLabel(st.focusQuarter) + " (15-Min Window)";
+      else if (st.focusHour !== null) scopeTxt = hourRangeLabel(st.focusHour) + " (1-Hour Window)";
+      focusHtml = '<div class="focus-bar">' +
+        '<strong>View: ' + esc(LEVEL_NAMES[st.zoom]) + '</strong> · <span>Scope: ' + esc(scopeTxt) + '</span>' +
+        '<span style="flex:1"></span>' +
+        (st.zoom > 1 ? '<button type="button" class="btn sec sm" data-act="zoom-out">← Zoom Out (' + esc(LEVEL_NAMES[st.zoom - 1]) + ')</button>' : '') +
+        ((st.focusHour !== null || st.focusQuarter !== null) ? '<button type="button" class="btn sec sm" data-act="clear-focus">Show All 24h</button>' : '') +
+        '<a class="btn sm" href="' + esc(adhocUrlFor(cam, st)) + '">Export Copy for Window</a>' +
+        '</div>';
+    }
+
+    // 3. Render content according to semantic zoom level (1 = Hourly, 2 = 15-Min, 3 = Raw Script)
+    let bodyHtml = "";
+    if (st.zoom === 1) {
+      if (!cam.hourly.length) {
+        bodyHtml = '<div class="muted">No conversations or room actions recorded on this date.</div>';
+      } else {
+        bodyHtml = '<div class="tl-spine">' + cam.hourly.map(h => {
+          const parties = (h.parties || []).map(p => '<span class="tag party">' + esc(p) + '</span>').join("");
+          const topics = (h.topics || []).map(t => "<li>" + esc(t) + "</li>").join("");
+          const spBadge = h.transcript_count > 0
+            ? '<span class="tag speech">' + h.transcript_count + ' speech</span>'
+            : '<span class="tag off">' + h.event_count + ' actions</span>';
+          return '<div class="tl-node clickable' + (h.transcript_count > 0 ? ' has-speech' : '') + '" data-drill-hour="' + h.hour_index + '">' +
+            '<div class="tl-node-head">' +
+              '<div><span class="tl-time">' + esc(h.slot_label) + '</span> ' + spBadge +
+              ' <span class="muted">(' + h.active_15m_slots + '/4 active 15m slots)</span> ' + parties + '</div>' +
+              '<span class="tl-hint">Click or Zoom In (+) for 15-Min →</span>' +
+            '</div>' +
+            '<div class="muted">Actions: ' + esc(h.actions_summary || "—") + '</div>' +
+            (topics ? '<ul class="tl-topics">' + topics + '</ul>' : '') +
+          '</div>';
+        }).join("") + '</div>';
+      }
+    } else if (st.zoom === 2) {
+      const list15 = cam.slots_15m.filter(s => st.focusHour === null || s.hour_index === st.focusHour);
+      if (!list15.length) {
+        bodyHtml = '<div class="muted">No 15-minute activity in this window. Click "Show All 24h" or another green/blue bar on the ruler above.</div>';
+      } else {
+        bodyHtml = '<div class="tl-spine">' + list15.map(s => {
+          const parties = (s.parties || []).map(p => '<span class="tag party">' + esc(p) + '</span>').join("");
+          const topics = (s.topics || []).map(t => "<li>" + esc(t) + "</li>").join("");
+          const spBadge = s.transcript_count > 0
+            ? '<span class="tag speech">' + s.transcript_count + ' speech</span>'
+            : '<span class="tag off">' + s.event_count + ' actions</span>';
+          return '<div class="tl-node clickable' + (s.transcript_count > 0 ? ' has-speech' : '') + '" data-drill-quarter="' + s.quarter_index + '">' +
+            '<div class="tl-node-head">' +
+              '<div><span class="tl-time">' + esc(s.slot_label) + '</span> ' + spBadge + ' ' + parties + '</div>' +
+              '<span class="tl-hint">Click or Zoom In (+) for Raw Script →</span>' +
+            '</div>' +
+            '<div class="muted">Actions: ' + esc(s.actions_summary || "—") + '</div>' +
+            (topics ? '<ul class="tl-topics">' + topics + '</ul>' : '') +
+          '</div>';
+        }).join("") + '</div>';
+      }
+    } else {
+      const speechOnly = rawSpeechOnlyChk && rawSpeechOnlyChk.checked;
+      const lines = cam.raw_script.filter(item => {
+        if (speechOnly && item.entry_type !== "speech") return false;
+        if (st.focusQuarter !== null) return item.quarter_index === st.focusQuarter;
+        if (st.focusHour !== null) return item.hour_index === st.focusHour;
+        return true;
+      });
+      if (!lines.length) {
+        bodyHtml = '<div class="muted">No raw ' + (speechOnly ? 'speech transcripts' : 'script entries') + ' in this zoomed window.</div>';
+      } else {
+        bodyHtml = '<div style="display:flex;flex-direction:column;gap:6px;max-height:520px;overflow-y:auto;padding-right:4px">' +
+          lines.map(item => {
+            if (item.entry_type === "speech") {
+              const langBadge = item.language ? '<span class="tag speech">' + esc(item.language) + '</span> ' : '<span class="tag speech">Speech</span> ';
+              const spk = item.speaker ? '<strong>' + esc(item.speaker) + ':</strong> ' : '';
+              return '<div class="raw-line speech"><span class="raw-ts">' + esc(item.clock) + '</span><div>' + langBadge + spk + esc(item.text) + '</div></div>';
+            }
+            const ptags = (item.parties || []).map(p => '<span class="tag party">' + esc(p) + '</span>').join("");
+            return '<div class="raw-line action"><span class="raw-ts">' + esc(item.clock) + '</span><div><span class="tag off">' + esc(item.kind) + '</span> ' + ptags + ' ' + esc(item.text) + '</div></div>';
+          }).join("") + '</div>';
+      }
+    }
+
+    const lane = document.createElement("section");
+    lane.className = "cam-lane";
+    lane.dataset.cid = cam.camera_id;
+    lane.innerHTML =
+      '<div class="cam-head">' +
+        '<div>' +
+          '<span class="cam-title">' + esc(cam.room_name) + '</span> ' +
+          '<code>' + esc(cam.camera_id) + '</code> ' +
+          (cam.day_speech_count > 0 ? '<span class="tag speech">' + cam.day_speech_count + ' speech</span>' : '') +
+          (cam.day_action_count > 0 ? '<span class="tag off">' + cam.day_action_count + ' actions</span>' : '') +
+        '</div>' +
+        '<div class="row" style="align-items:center">' +
+          '<div class="pills">' +
+            '<button type="button" class="pill' + (st.zoom === 1 ? ' active' : '') + '" data-cam-zoom="1">1 · Hourly</button>' +
+            '<button type="button" class="pill' + (st.zoom === 2 ? ' active' : '') + '" data-cam-zoom="2">2 · 15-Min</button>' +
+            '<button type="button" class="pill' + (st.zoom === 3 ? ' active' : '') + '" data-cam-zoom="3">3 · Raw Script</button>' +
+          '</div>' +
+          '<a class="btn sec sm" href="' + esc(adhocUrlFor(cam, st)) + '">Ad-Hoc Report</a>' +
+        '</div>' +
+      '</div>' +
+      '<div class="ruler-wrap" title="Scroll mouse wheel over this 24h bar (or click any slot) to zoom: Hourly → 15-Min → Raw Script">' +
+        '<div class="ruler-track">' + cellsHtml + '</div>' +
+        '<div class="ruler-hours">' + hoursLabels + '</div>' +
+      '</div>' +
+      focusHtml +
+      bodyHtml;
+
+    // Bind per-lane events
+    lane.querySelectorAll("[data-cam-zoom]").forEach(btn => {
+      btn.addEventListener("click", () => zoomCamera(cam.camera_id, Number(btn.dataset.camZoom), st.focusHour, st.focusQuarter));
+    });
+    const btnOut = lane.querySelector("[data-act='zoom-out']");
+    if (btnOut) btnOut.addEventListener("click", () => zoomCamera(cam.camera_id, st.zoom - 1, st.focusHour, null));
+    const btnClear = lane.querySelector("[data-act='clear-focus']");
+    if (btnClear) btnClear.addEventListener("click", () => { st.focusHour = null; st.focusQuarter = null; renderAll(); });
+
+    lane.querySelectorAll("[data-drill-hour]").forEach(el => {
+      el.addEventListener("click", () => zoomCamera(cam.camera_id, 2, Number(el.dataset.drillHour), null));
+    });
+    lane.querySelectorAll("[data-drill-quarter]").forEach(el => {
+      el.addEventListener("click", () => zoomCamera(cam.camera_id, 3, Math.floor(Number(el.dataset.drillQuarter) / 4), Number(el.dataset.drillQuarter)));
+    });
+
+    const ruler = lane.querySelector(".ruler-wrap");
+    ruler.querySelectorAll(".q-cell").forEach(cell => {
+      cell.addEventListener("click", () => {
+        const q = Number(cell.dataset.q);
+        const h = Math.floor(q / 4);
+        const nextZ = st.zoom === 1 ? 2 : 3;
+        zoomCamera(cam.camera_id, nextZ, h, nextZ === 3 ? q : null);
+      });
+    });
+
+    // Smooth Mouse-Wheel Semantic Zoom directly on the 24h timeline bar (or Ctrl+Wheel anywhere on the card)
+    let lastWheel = 0;
+    const handleWheel = (ev, fromRuler) => {
+      if (!fromRuler && !ev.ctrlKey) return;
+      ev.preventDefault();
+      const now = Date.now();
+      if (now - lastWheel < 140) return;
+      lastWheel = now;
+      const targetCell = ev.target && ev.target.dataset && ev.target.dataset.q !== undefined ? Number(ev.target.dataset.q) : null;
+      const anchorQ = targetCell !== null ? targetCell : st.focusQuarter;
+      const anchorH = anchorQ !== null ? Math.floor(anchorQ / 4) : st.focusHour;
+      if (ev.deltaY < 0) {
+        const nz = Math.min(3, st.zoom + 1);
+        zoomCamera(cam.camera_id, nz, anchorH, nz === 3 ? anchorQ : null);
+      } else if (ev.deltaY > 0) {
+        const nz = Math.max(1, st.zoom - 1);
+        zoomCamera(cam.camera_id, nz, nz === 2 ? anchorH : null, null);
+      }
+    };
+    ruler.addEventListener("wheel", ev => handleWheel(ev, true), { passive: false });
+    lane.addEventListener("wheel", ev => handleWheel(ev, false), { passive: false });
+
+    return lane;
+  }
+
+  function renderAll() {
+    container.innerHTML = "";
+    const hasAnyActive = DATA.cameras.some(c => c.day_speech_count > 0 || c.day_action_count > 0);
+    const hideIdle = hideIdleChk && hideIdleChk.checked && hasAnyActive;
+    let shown = 0;
+    for (const cam of DATA.cameras) {
+      if (hideIdle && cam.day_speech_count === 0 && cam.day_action_count === 0) continue;
+      container.appendChild(renderCameraLane(cam));
+      shown++;
+    }
+    if (shown === 0) {
+      container.innerHTML = '<div class="card"><p class="muted">No cameras matched the current filter on ' + esc(DATA.date) + '.</p></div>';
+    }
+  }
+
+  if (globalSlider) {
+    globalSlider.addEventListener("input", () => setGlobalZoom(Number(globalSlider.value)));
+  }
+  globalPills.forEach(btn => {
+    btn.addEventListener("click", () => setGlobalZoom(Number(btn.dataset.globalZoom)));
+  });
+  const btnMinus = document.getElementById("zoom-minus");
+  const btnPlus = document.getElementById("zoom-plus");
+  if (btnMinus) btnMinus.addEventListener("click", () => setGlobalZoom(globalZoom - 1));
+  if (btnPlus) btnPlus.addEventListener("click", () => setGlobalZoom(globalZoom + 1));
+  if (hideIdleChk) hideIdleChk.addEventListener("change", renderAll);
+  if (rawSpeechOnlyChk) rawSpeechOnlyChk.addEventListener("change", renderAll);
+
+  renderAll();
+})();
+"""
 
 
 def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandler]:
@@ -465,18 +852,18 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                     return
                 body = """
                 <div class="card login-box">
-                  <h2>First-Time Security Setup · 設定管理密碼 / PIN</h2>
-                  <p class="muted">Set a 4–64 character PIN or password to protect camera transcripts and management reports on your LAN.</p>
+                  <h2>First-Time Security Setup</h2>
+                  <p class="muted">Set a 4–64 character PIN or password to protect camera timelines, transcripts, and management reports on your LAN.</p>
                   <form method="post" action="/setup-pin">
                     <div class="field" style="margin-bottom:12px">
                       <label>New Portal PIN / Password (4–64 chars)</label>
                       <input type="password" name="pin" minlength="4" maxlength="64" required autofocus/>
                     </div>
                     <div class="field" style="margin-bottom:16px">
-                      <label>Confirm PIN / Password · 確認密碼</label>
+                      <label>Confirm PIN / Password</label>
                       <input type="password" name="pin_confirm" minlength="4" maxlength="64" required/>
                     </div>
-                    <button type="submit" class="btn" style="width:100%">Save PIN &amp; Open Portal · 儲存並進入系統</button>
+                    <button type="submit" class="btn" style="width:100%">Save PIN &amp; Open Portal</button>
                   </form>
                 </div>
                 """
@@ -490,20 +877,20 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                     self._redirect("/setup-pin")
                     return
                 if portal.sessions.validate(self._session_token()):
-                    self._redirect("/daily")
+                    self._redirect("/timeline")
                     return
                 wait_s = portal.sessions.check_lockout(self._client_ip())
                 lock_err = f"Too many failed attempts. Please wait {wait_s}s." if wait_s else err
                 body = """
                 <div class="card login-box">
-                  <h2>Transcript &amp; Action Report Login · 報告系統登入</h2>
+                  <h2>Keystone Report Portal Sign In</h2>
                   <p class="muted">Enter your Portal password or Appliance Admin PIN.</p>
                   <form method="post" action="/login">
                     <div class="field" style="margin-bottom:16px">
-                      <label>PIN / Password · 管理密碼</label>
+                      <label>PIN / Password</label>
                       <input type="password" name="pin" required autofocus/>
                     </div>
-                    <button type="submit" class="btn" style="width:100%">Sign In · 登入</button>
+                    <button type="submit" class="btn" style="width:100%">Sign In</button>
                   </form>
                 </div>
                 """
@@ -516,7 +903,22 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
             if csrf is None:
                 return
 
-            if route in ("/", "/daily"):
+            if route == "/api/timeline":
+                payload = iv_lib.build_day_timeline_payload(
+                    portal.store,
+                    date_str=qs.get("date") or None,
+                    camera_id=qs.get("camera", "ALL"),
+                    summary_lang="en",
+                    refresh_llm=(qs.get("refresh") == "1"),
+                    llm_fn=portal.llm_fn,
+                )
+                self._send_json(200, payload)
+                return
+
+            if route in ("/", "/timeline"):
+                self._render_timeline(csrf, qs, msg, err)
+                return
+            if route == "/daily":
                 self._render_daily(csrf, qs, msg, err)
                 return
             if route == "/adhoc":
@@ -559,26 +961,111 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
 
             self._send_html(404, "<h1>404 Not Found</h1>")
 
+        def _render_timeline(self, csrf: str, qs: dict[str, str], msg: str, err: str) -> None:
+            avail_dates = iv_lib.list_available_dates(portal.store, limit=10)
+            today = dt.datetime.now().astimezone().strftime("%Y-%m-%d")
+            # Default to requested date, or most recent date with speech transcripts if today has none yet
+            if qs.get("date"):
+                date_str = qs["date"]
+            else:
+                speech_day = next((d["date"] for d in avail_dates if d["speech_count"] > 0), "")
+                date_str = speech_day or today
+
+            cam_filter = (qs.get("camera") or "ALL").strip() or "ALL"
+            payload = iv_lib.build_day_timeline_payload(
+                portal.store,
+                date_str=date_str,
+                camera_id=cam_filter,
+                summary_lang="en",
+                refresh_llm=(qs.get("refresh") == "1"),
+                llm_fn=portal.llm_fn,
+            )
+
+            all_cams = iv_lib.discover_cameras(portal.store)
+            cam_opts = ['<option value="ALL">All Active Cameras</option>']
+            for c in all_cams:
+                sel = " selected" if c["camera_id"] == cam_filter.upper() else ""
+                badge = f" ({c['transcript_count']} speech / {c['event_count']} actions)" if (c["transcript_count"] or c["event_count"]) else ""
+                cam_opts.append(f'<option value="{esc(c["camera_id"])}"{sel}>{esc(c["room_name"])} [{esc(c["camera_id"])}]{esc(badge)}</option>')
+
+            chips_html = "".join(
+                f'<a class="date-chip{" active" if d["date"] == date_str else ""}" '
+                f'href="/timeline?{urlencode({"date": d["date"], "camera": cam_filter})}">'
+                f'{esc(d["date"])} ({int(d["speech_count"])} speech · {int(d["action_count"])} act)</a>'
+                for d in avail_dates
+            )
+
+            # Safe JSON embedding inside HTML <script>
+            safe_json = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
+
+            body = f"""
+            <div class="sticky-zoom">
+              <div class="row" style="justify-content:space-between;align-items:center">
+                <form method="get" action="/timeline" class="row" style="align-items:center;margin:0">
+                  <div class="field" style="min-width:145px;flex:0">
+                    <label>Date</label>
+                    <input type="date" name="date" value="{esc(date_str)}" onchange="this.form.submit()"/>
+                  </div>
+                  <div class="field" style="min-width:250px;flex:0">
+                    <label>Camera</label>
+                    <select name="camera" onchange="this.form.submit()">{"".join(cam_opts)}</select>
+                  </div>
+                  <label style="font-size:12.5px;font-weight:600;margin-top:16px;display:flex;align-items:center;gap:5px">
+                    <input type="checkbox" id="hide-idle-cams" checked/> Hide Idle Cameras
+                  </label>
+                  <label style="font-size:12.5px;font-weight:600;margin-top:16px;display:flex;align-items:center;gap:5px">
+                    <input type="checkbox" id="raw-speech-only"/> Speech Only (in Raw Zoom)
+                  </label>
+                </form>
+
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                  <span style="font-size:12.5px;font-weight:700;color:#334155">Timeline Zoom:</span>
+                  <button type="button" class="btn sec sm" id="zoom-minus" title="Zoom Out">−</button>
+                  <input type="range" id="global-zoom-slider" min="1" max="3" step="1" value="1" style="width:90px;cursor:pointer"/>
+                  <button type="button" class="btn sec sm" id="zoom-plus" title="Zoom In">+</button>
+                  <div class="pills">
+                    <button type="button" class="pill active" data-global-zoom="1">1 · Hourly (Default)</button>
+                    <button type="button" class="pill" data-global-zoom="2">2 · 15-Min</button>
+                    <button type="button" class="pill" data-global-zoom="3">3 · Raw Script</button>
+                  </div>
+                </div>
+              </div>
+              <div class="date-chips">
+                <span class="muted" style="align-self:center;margin-right:4px">Recent Activity:</span>
+                {chips_html}
+              </div>
+              <div class="muted" style="margin-top:6px">
+                Tip: Default view shows <strong>Hourly English Summaries</strong> (rolled up from 15-min summaries). Scroll your mouse wheel over any camera's 24h bar, click any summary block, or drag the zoom slider to drill into <strong>15-Min Summaries</strong> and the <strong>Raw Verbatim Script</strong> (auto-detected spoken language).
+              </div>
+            </div>
+
+            <div id="camera-lanes"></div>
+            <script id="timeline-payload" type="application/json">{safe_json}</script>
+            <script>{_TIMELINE_JS}</script>
+            """
+            self._send_html(200, _portal_shell_html(
+                title="Camera Timeline", active_nav="timeline", body_html=body, csrf_token=csrf, flash_msg=msg, flash_err=err
+            ))
+
         def _render_daily(self, csrf: str, qs: dict[str, str], msg: str, err: str) -> None:
             today = dt.datetime.now().astimezone().strftime("%Y-%m-%d")
             date_str = qs.get("date", today)
             bucket = 15 if qs.get("bucket") == "15" else 60
             cam_filter = (qs.get("camera") or "ALL").strip() or "ALL"
-            lang = qs.get("lang") or portal.store.get_setting("default_summary_lang", "bilingual")
 
             cams = iv_lib.discover_cameras(portal.store)
             scope_slug = iv_lib.safe_slug(cam_filter.lower())
             report_id = f"daily-{date_str}-{scope_slug}-{bucket}m"
             rep = portal.store.get_report(report_id)
 
-            cam_opts = ['<option value="ALL">All Cameras / 全部鏡頭</option>']
+            cam_opts = ['<option value="ALL">All Cameras</option>']
             for c in cams:
                 sel = " selected" if c["camera_id"] == cam_filter.upper() else ""
-                stats_badge = f" [{c['transcript_count']} stt / {c['event_count']} act]" if (c["transcript_count"] or c["event_count"]) else ""
+                stats_badge = f" [{c['transcript_count']} speech / {c['event_count']} actions]" if (c["transcript_count"] or c["event_count"]) else ""
                 cam_opts.append(f'<option value="{esc(c["camera_id"])}"{sel}>{esc(c["room_name"])} ({esc(c["camera_id"])}){esc(stats_badge)}</option>')
 
-            q15 = urlencode({"date": date_str, "camera": cam_filter, "bucket": "15", "lang": lang})
-            q60 = urlencode({"date": date_str, "camera": cam_filter, "bucket": "60", "lang": lang})
+            q15 = urlencode({"date": date_str, "camera": cam_filter, "bucket": "15"})
+            q60 = urlencode({"date": date_str, "camera": cam_filter, "bucket": "60"})
 
             rep_html = ""
             if rep is not None:
@@ -599,13 +1086,13 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                     )
                 table_block = (
                     "<table><thead><tr><th>Time Slot</th><th>Room / Camera</th><th>Parties Present</th>"
-                    "<th>Observed Actions</th><th>Topics Discussed</th><th>Transcript</th></tr></thead>"
+                    "<th>Observed Actions</th><th>Topics Discussed (English)</th><th>Raw Speech</th></tr></thead>"
                     f"<tbody>{''.join(rows)}</tbody></table>"
                     if rows
                     else '<p class="muted">No active visitors or transcripts were recorded on this date/scope.</p>'
                 )
                 rid = esc(str(rep["report_id"]))
-                heading = "15-Minute Summaries · 每15分鐘摘要明細" if bucket == 15 else "1-Hour Summaries (Synthesized from 15-Minute Summaries) · 每小時匯總（由15分鐘摘要合成）"
+                heading = "15-Minute English Summaries" if bucket == 15 else "1-Hour English Summaries (Synthesized from 15-Minute Summaries)"
                 rep_html = f"""
                 <div class="card">
                   <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:12px">
@@ -614,14 +1101,14 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                       <div class="muted">Parties: {"".join(f'<span class="tag party">{esc(str(p))}</span>' for p in parties) or "None"}</div>
                     </div>
                     <div class="row">
-                      <a class="btn green" target="_blank" href="/report/{rid}/view?print=1">Print / Save PDF · 列印 PDF</a>
+                      <a class="btn green" target="_blank" href="/report/{rid}/view?print=1">Print / Save PDF</a>
                       <a class="btn sec" target="_blank" href="/report/{rid}/view">Full Verbatim View</a>
                       <a class="btn sec" href="/report/{rid}/download/html">HTML</a>
                       <a class="btn sec" href="/report/{rid}/download/md">Markdown</a>
                       <a class="btn sec" href="/report/{rid}/download/json">JSON</a>
                     </div>
                   </div>
-                  <h3>Executive Summary · 管理層總結</h3>
+                  <h3>Executive Summary</h3>
                   <div class="exec-pre" style="margin-bottom:16px">{esc(str(rep.get("executive_summary") or ""))}</div>
                   <h3>{heading}</h3>
                   {table_block}
@@ -630,7 +1117,7 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
             else:
                 rep_html = f"""
                 <div class="card">
-                  <p class="muted">No saved {bucket}-minute daily report yet for <strong>{esc(date_str)}</strong> ({esc(cam_filter)}). Click <strong>Generate / Refresh Report Now</strong> above to build 15m → 1h summaries and assemble it.</p>
+                  <p class="muted">No saved {bucket}-minute daily report yet for <strong>{esc(date_str)}</strong> ({esc(cam_filter)}). Click <strong>Generate / Refresh Report Now</strong> above to build it.</p>
                 </div>
                 """
 
@@ -639,8 +1126,8 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                 f'<tr><td>{esc(str(r.get("report_date") or ""))}</td>'
                 f'<td>{esc(str(r.get("room_name") or r["camera_id"]))}</td>'
                 f'<td>{int(r["bucket_minutes"])} min</td>'
-                f'<td><a class="btn sec" target="_blank" href="/report/{esc(str(r["report_id"]))}/view">Open</a> '
-                f'<a class="btn sec" target="_blank" href="/report/{esc(str(r["report_id"]))}/view?print=1">Print PDF</a></td></tr>'
+                f'<td><a class="btn sec sm" target="_blank" href="/report/{esc(str(r["report_id"]))}/view">Open</a> '
+                f'<a class="btn sec sm" target="_blank" href="/report/{esc(str(r["report_id"]))}/view?print=1">Print PDF</a></td></tr>'
                 for r in recent_daily
             )
 
@@ -648,45 +1135,37 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
             <div class="card">
               <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:14px">
                 <div>
-                  <h2 style="margin:0">Daily Management Reports · 每日管理層報告</h2>
-                  <div class="muted">Passive DB copy on every transcript → 15-min summaries → 1-hour summaries built from 15-min summaries (0 extra video processes; DVR stores video).</div>
+                  <h2 style="margin:0">Daily Management Reports (English)</h2>
+                  <div class="muted">Auto-language speech recognition → English 15-minute summaries → English 1-hour rollups (video stays on UniFi Protect DVR).</div>
                 </div>
                 <div class="pills">
-                  <a class="pill{" active" if bucket == 15 else ""}" href="/daily?{q15}">15-Minute Summaries (每15分鐘)</a>
-                  <a class="pill{" active" if bucket == 60 else ""}" href="/daily?{q60}">1-Hour Rollups (每1小時)</a>
+                  <a class="pill{" active" if bucket == 15 else ""}" href="/daily?{q15}">15-Minute Summaries</a>
+                  <a class="pill{" active" if bucket == 60 else ""}" href="/daily?{q60}">1-Hour Rollups</a>
                 </div>
               </div>
               <form method="post" action="/daily/generate" class="row">
                 <input type="hidden" name="csrf_token" value="{esc(csrf)}"/>
                 <div class="field">
-                  <label>Report Date · 日期</label>
+                  <label>Report Date</label>
                   <input type="date" name="date" value="{esc(date_str)}" required/>
                 </div>
                 <div class="field">
-                  <label>Room / Camera · 會談室／鏡頭</label>
+                  <label>Room / Camera</label>
                   <select name="camera">{"".join(cam_opts)}</select>
                 </div>
                 <div class="field">
-                  <label>Granularity · 時間單位</label>
+                  <label>Granularity</label>
                   <select name="bucket">
-                    <option value="15"{" selected" if bucket == 15 else ""}>15-Minute Summaries (每15分鐘)</option>
-                    <option value="60"{" selected" if bucket == 60 else ""}>1-Hour Rollup from 15m (每1小時匯總)</option>
+                    <option value="15"{" selected" if bucket == 15 else ""}>15-Minute Summaries</option>
+                    <option value="60"{" selected" if bucket == 60 else ""}>1-Hour Rollup (from 15m)</option>
                   </select>
                 </div>
-                <div class="field">
-                  <label>Summary Language · 摘要語言</label>
-                  <select name="lang">
-                    <option value="bilingual"{" selected" if lang == "bilingual" else ""}>Bilingual (English + 繁體中文)</option>
-                    <option value="en"{" selected" if lang == "en" else ""}>English</option>
-                    <option value="zh-HK"{" selected" if lang == "zh-HK" else ""}>繁體中文 (Traditional Chinese)</option>
-                  </select>
-                </div>
-                <button type="submit" class="btn">Generate / Refresh Report Now · 立即生成</button>
+                <button type="submit" class="btn">Generate / Refresh Report Now</button>
               </form>
             </div>
             {rep_html}
             <div class="card">
-              <h3>Recent Daily Reports · 最近生成的每日報告</h3>
+              <h3>Recent Daily Reports</h3>
               {("<table><thead><tr><th>Date</th><th>Scope</th><th>Slot Size</th><th>Actions</th></tr></thead><tbody>" + rec_rows + "</tbody></table>") if rec_rows else '<p class="muted">None generated yet.</p>'}
             </div>
             """
@@ -696,15 +1175,17 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
 
         def _render_adhoc(self, csrf: str, qs: dict[str, str], msg: str, err: str) -> None:
             now_dt = dt.datetime.now().astimezone()
-            start_default = (now_dt - dt.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M")
-            end_default = now_dt.strftime("%Y-%m-%dT%H:%M")
-            lang = portal.store.get_setting("default_summary_lang", "bilingual")
+            start_default = qs.get("start_dt") or (now_dt - dt.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M")
+            end_default = qs.get("end_dt") or now_dt.strftime("%Y-%m-%dT%H:%M")
+            sel_cam_q = (qs.get("camera") or "").strip().upper()
+            sel_bucket_q = qs.get("bucket", "15")
             cams = iv_lib.discover_cameras(portal.store)
 
             cam_opts = []
             for c in cams:
-                stats_badge = f" [{c['transcript_count']} stt / {c['event_count']} act]" if (c["transcript_count"] or c["event_count"]) else ""
-                cam_opts.append(f'<option value="{esc(c["camera_id"])}">{esc(c["room_name"])} ({esc(c["camera_id"])}){esc(stats_badge)}</option>')
+                sel = " selected" if c["camera_id"] == sel_cam_q else ""
+                stats_badge = f" [{c['transcript_count']} speech / {c['event_count']} actions]" if (c["transcript_count"] or c["event_count"]) else ""
+                cam_opts.append(f'<option value="{esc(c["camera_id"])}"{sel}>{esc(c["room_name"])} ({esc(c["camera_id"])}){esc(stats_badge)}</option>')
             if not cam_opts:
                 cam_opts.append('<option value="ROOM1">ROOM1</option>')
 
@@ -716,10 +1197,10 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                     rid = esc(str(rep["report_id"]))
                     focus_html = f"""
                     <div class="card" style="border-color:#2563eb;border-width:2px">
-                      <h2>Ad-Hoc Report &amp; Participant Written Copy Ready · 報告與對話紀錄副本已備妥</h2>
+                      <h2>Ad-Hoc Report &amp; Participant Written Copy Ready</h2>
                       <p><strong>{esc(str(rep["title"]))}</strong> <span class="muted">(Video recording retained on UniFi Protect DVR)</span></p>
                       <div class="row" style="margin-bottom:12px">
-                        <a class="btn green" target="_blank" href="/report/{rid}/view?print=1">Print / Save PDF Copy · 列印副本 PDF</a>
+                        <a class="btn green" target="_blank" href="/report/{rid}/view?print=1">Print / Save PDF Copy</a>
                         <a class="btn sec" target="_blank" href="/report/{rid}/view">View Report</a>
                         <a class="btn sec" href="/report/{rid}/download/txt">Verbatim (.TXT)</a>
                         <a class="btn sec" href="/report/{rid}/download/srt">Subtitles (.SRT)</a>
@@ -739,70 +1220,60 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                     f'<tr><td><strong>{esc(str(r["title"]))}</strong><div class="muted">{esc(iv_lib.fmt_datetime(int(r["start_ms"])))} → {esc(iv_lib.fmt_clock(int(r["end_ms"])))}</div></td>'
                     f'<td>{esc(str(r.get("room_name") or r["camera_id"]))}</td>'
                     f"<td>{esc(gran)}</td>"
-                    f'<td><a class="btn sec" target="_blank" href="/report/{rid}/view?print=1">Print PDF</a> '
-                    f'<a class="btn sec" href="/report/{rid}/download/zip">Transcript .ZIP</a> '
-                    f'<a class="btn sec" href="/adhoc?report_id={rid}">Details</a></td></tr>'
+                    f'<td><a class="btn sec sm" target="_blank" href="/report/{rid}/view?print=1">Print PDF</a> '
+                    f'<a class="btn sec sm" href="/report/{rid}/download/zip">Transcript .ZIP</a> '
+                    f'<a class="btn sec sm" href="/adhoc?report_id={rid}">Details</a></td></tr>'
                 )
 
             body = f"""
             {focus_html}
             <div class="card">
-              <h2>Create Ad-Hoc Time-Range Report &amp; Participant Transcript Copy · 建立自訂時段報告及與會者書面紀錄副本</h2>
-              <p class="muted">Assembles cached 15-minute &amp; 1-hour summaries plus the full verbatim transcript (printable HTML/PDF + TXT + SRT) for any camera and time window. Video recordings remain directly on your UniFi Protect DVR.</p>
+              <h2>Create Ad-Hoc Time-Range Report &amp; Participant Transcript Copy</h2>
+              <p class="muted">Assembles English 15-minute / 1-hour summaries plus the full verbatim transcript (in the original spoken language) for any camera and time range. Video recordings remain on your UniFi Protect DVR.</p>
               <form method="post" action="/adhoc/generate">
                 <input type="hidden" name="csrf_token" value="{esc(csrf)}"/>
                 <div class="row" style="margin-bottom:12px">
                   <div class="field">
-                    <label>Room / Camera · 會談室鏡頭</label>
+                    <label>Room / Camera</label>
                     <select name="camera" required>{"".join(cam_opts)}</select>
                   </div>
                   <div class="field">
-                    <label>Start Date &amp; Time · 開始時間</label>
+                    <label>Start Date &amp; Time</label>
                     <input type="datetime-local" name="start_dt" value="{esc(start_default)}" required/>
                   </div>
                   <div class="field">
-                    <label>End Date &amp; Time · 結束時間</label>
+                    <label>End Date &amp; Time</label>
                     <input type="datetime-local" name="end_dt" value="{esc(end_default)}" required/>
                   </div>
                 </div>
                 <div class="row" style="margin-bottom:12px">
                   <div class="field">
-                    <label>Breakdown Granularity · 時間分段</label>
+                    <label>Breakdown Granularity</label>
                     <select name="bucket">
-                      <option value="15">15-Minute Summaries (每15分鐘分段)</option>
-                      <option value="60">1-Hour Rollups from 15m (每1小時分段)</option>
-                      <option value="0">Single Unified Session (單次完整會談)</option>
+                      <option value="15"{" selected" if sel_bucket_q == "15" else ""}>15-Minute Summaries</option>
+                      <option value="60"{" selected" if sel_bucket_q == "60" else ""}>1-Hour Rollups (from 15m)</option>
+                      <option value="0"{" selected" if sel_bucket_q == "0" else ""}>Single Unified Session</option>
                     </select>
                   </div>
                   <div class="field">
-                    <label>Summary Language · 報告語言</label>
-                    <select name="lang">
-                      <option value="bilingual"{" selected" if lang == "bilingual" else ""}>Bilingual (English + 繁體中文)</option>
-                      <option value="en"{" selected" if lang == "en" else ""}>English</option>
-                      <option value="zh-HK"{" selected" if lang == "zh-HK" else ""}>繁體中文 (Traditional Chinese)</option>
-                    </select>
-                  </div>
-                  <div class="field">
-                    <label>Meeting / Case Title (Optional) · 會談標題／檔案編號</label>
+                    <label>Meeting / Case Title (Optional)</label>
                     <input type="text" name="title" placeholder="e.g. Client Consultation #2026-108"/>
                   </div>
-                </div>
-                <div class="row">
                   <div class="field" style="flex:2">
-                    <label>Attending Parties (Optional CSV) · 參與方姓名／代表</label>
+                    <label>Attending Parties (Optional CSV)</label>
                     <input type="text" name="parties" placeholder="e.g. Mr. Chan (Client), Ms. Lee (Manager)"/>
                   </div>
-                  <button type="submit" class="btn">Generate Report &amp; Transcript Copy · 生成報告及書面副本</button>
                 </div>
+                <button type="submit" class="btn">Generate Report &amp; Transcript Copy</button>
               </form>
             </div>
             <div class="card">
-              <h3>Saved Ad-Hoc Reports &amp; Transcript Copies · 已儲存之自訂報告與副本</h3>
+              <h3>Saved Ad-Hoc Reports &amp; Transcript Copies</h3>
               {("<table><thead><tr><th>Title &amp; Window</th><th>Room / Camera</th><th>Mode</th><th>Downloads</th></tr></thead><tbody>" + "".join(rows) + "</tbody></table>") if rows else '<p class="muted">No ad-hoc reports generated yet.</p>'}
             </div>
             """
             self._send_html(200, _portal_shell_html(
-                title="Ad-Hoc & Transcript Copy", active_nav="adhoc", body_html=body, csrf_token=csrf, flash_msg=msg, flash_err=err
+                title="Ad-Hoc & Participant Copy", active_nav="adhoc", body_html=body, csrf_token=csrf, flash_msg=msg, flash_err=err
             ))
 
         def _render_live(self, csrf: str, qs: dict[str, str], msg: str, err: str) -> None:
@@ -814,7 +1285,7 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
             cam_opts = []
             for c in cams:
                 sel = " selected" if c["camera_id"] == sel_cam else ""
-                cam_opts.append(f'<option value="{esc(c["camera_id"])}"{sel}>{esc(c["room_name"])} ({esc(c["camera_id"])}) [{c["transcript_count"]} stt]</option>')
+                cam_opts.append(f'<option value="{esc(c["camera_id"])}"{sel}>{esc(c["room_name"])} ({esc(c["camera_id"])}) [{c["transcript_count"]} speech]</option>')
 
             events, trans, aliases = ([], [], portal.store.list_party_aliases())
             if sel_cam and sel_cam != "ALL":
@@ -843,7 +1314,7 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                 f'<td><form method="post" action="/live/delete-alias" style="margin:0">'
                 f'<input type="hidden" name="csrf_token" value="{esc(csrf)}"/>'
                 f'<input type="hidden" name="alias_id" value="{int(a["id"])}"/>'
-                f'<button type="submit" class="btn sec">Remove</button></form></td></tr>'
+                f'<button type="submit" class="btn sec sm">Remove</button></form></td></tr>'
                 for a in aliases[:30]
             )
 
@@ -851,8 +1322,8 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
             <div class="card">
               <div class="row" style="justify-content:space-between;align-items:center">
                 <div>
-                  <h2 style="margin:0">Live Transcript Copies, 15m→1h Rollups &amp; Party Tagging ({esc(today)})</h2>
-                  <div class="muted">Today on selected camera: <strong>{len(trans)}</strong> speech segments · <strong>{len(events)}</strong> actions · Total cached summaries: <strong>{s15_cnt}</strong> × 15m, <strong>{s1h_cnt}</strong> × 1h</div>
+                  <h2 style="margin:0">Party Tagging, Room Notes &amp; Today's Raw Feed ({esc(today)})</h2>
+                  <div class="muted">Today on selected camera: <strong>{len(trans)}</strong> speech segments · <strong>{len(events)}</strong> actions · Cached English summaries: <strong>{s15_cnt}</strong> × 15m, <strong>{s1h_cnt}</strong> × 1h</div>
                 </div>
                 <div class="row">
                   <form method="get" action="/live" class="row">
@@ -862,7 +1333,7 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                   <form method="post" action="/live/rollup" style="margin:0">
                     <input type="hidden" name="csrf_token" value="{esc(csrf)}"/>
                     <input type="hidden" name="camera" value="{esc(sel_cam)}"/>
-                    <button type="submit" class="btn">Run 15m → 1h Summary Rollup Now</button>
+                    <button type="submit" class="btn">Run 15m → 1h English Rollup Now</button>
                   </form>
                 </div>
               </div>
@@ -870,7 +1341,7 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
 
             <div class="row" style="align-items:stretch">
               <div class="card" style="flex:1;min-width:320px">
-                <h3>Tag Attending Party / Face Alias · 登記訪客／與會者名稱</h3>
+                <h3>Tag Attending Party / Face Alias</h3>
                 <form method="post" action="/live/tag-party">
                   <input type="hidden" name="csrf_token" value="{esc(csrf)}"/>
                   <input type="hidden" name="camera" value="{esc(sel_cam)}"/>
@@ -883,13 +1354,13 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                     <div class="field"><label>End Time (blank=all day)</label><input type="time" name="end_time"/></div>
                     <div class="field"><label>Face ID Match (optional)</label><input type="text" name="face_or_tag" placeholder="Optional Face name"/></div>
                   </div>
-                  <button type="submit" class="btn">Save Party Tag · 儲存訪客標記</button>
+                  <button type="submit" class="btn">Save Party Tag</button>
                 </form>
                 {('<table style="margin-top:12px"><thead><tr><th>Cam</th><th>Party</th><th>Scope</th><th></th></tr></thead><tbody>' + al_html + "</tbody></table>") if al_html else ""}
               </div>
 
               <div class="card" style="flex:1;min-width:320px">
-                <h3>Log Room Consent / Action Note · 新增現場備註</h3>
+                <h3>Log Room Consent / Action Note</h3>
                 <form method="post" action="/live/add-note">
                   <input type="hidden" name="csrf_token" value="{esc(csrf)}"/>
                   <input type="hidden" name="camera" value="{esc(sel_cam)}"/>
@@ -897,24 +1368,24 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                     <label>Note / Consent Record (logged at current timestamp)</label>
                     <input type="text" name="note_text" placeholder="e.g. All parties entered room and confirmed recording consent" required/>
                   </div>
-                  <button type="submit" class="btn sec">Add Timestamped Note · 加入時間軸備註</button>
+                  <button type="submit" class="btn sec">Add Timestamped Note</button>
                 </form>
               </div>
             </div>
 
             <div class="row" style="align-items:flex-start">
               <div class="card" style="flex:3;min-width:340px">
-                <h3>Copied Verbatim Speech Transcripts · 語音逐字稿紀錄</h3>
+                <h3>Today's Raw Speech Transcripts (Auto-Detected Spoken Language)</h3>
                 {("<table><thead><tr><th>Time</th><th>Source</th><th>Verbatim Speech</th></tr></thead><tbody>" + tr_html + "</tbody></table>") if tr_html else '<p class="muted">No speech segments recorded today for this camera yet.</p>'}
               </div>
               <div class="card" style="flex:2;min-width:300px">
-                <h3>Copied Room Actions &amp; Detections · 畫面動作紀錄</h3>
+                <h3>Today's Observed Room Actions</h3>
                 {("<table><thead><tr><th>Time</th><th>Type</th><th>Observation</th></tr></thead><tbody>" + ev_html + "</tbody></table>") if ev_html else '<p class="muted">No action events recorded today for this camera yet.</p>'}
               </div>
             </div>
             """
             self._send_html(200, _portal_shell_html(
-                title="Live Transcripts & Parties", active_nav="live", body_html=body, csrf_token=csrf, flash_msg=msg, flash_err=err
+                title="Parties & Notes", active_nav="live", body_html=body, csrf_token=csrf, flash_msg=msg, flash_err=err
             ))
 
         def _render_settings(self, csrf: str, msg: str, err: str) -> None:
@@ -924,35 +1395,28 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
             cam_rows = []
             for c in cams:
                 cid = esc(c["camera_id"])
-                lg = c["summary_lang"]
                 cam_rows.append(f"""
                 <tr>
-                  <td><strong><code>{cid}</code></strong><br/><span class="muted">{int(c["transcript_count"])} transcripts · {int(c["event_count"])} actions</span></td>
-                  <td colspan="4">
+                  <td><strong><code>{cid}</code></strong><br/><span class="muted">{int(c["transcript_count"])} speech · {int(c["event_count"])} actions</span></td>
+                  <td colspan="3">
                     <form method="post" action="/settings/room" class="row" style="align-items:center">
                       <input type="hidden" name="csrf_token" value="{esc(csrf)}"/>
                       <input type="hidden" name="camera_id" value="{cid}"/>
                       <label><input type="checkbox" name="enabled" value="1"{" checked" if c["enabled"] else ""}/> Include in Daily Report</label>
-                      <input type="text" name="room_name" value="{esc(c["room_name"])}" placeholder="Room Name (e.g. Interview Room 1)" style="width:220px"/>
-                      <input type="text" name="protect_camera_id" value="{esc(c.get("protect_camera_id") or "")}" placeholder="Optional Protect 24-hex ID" style="width:210px"/>
-                      <select name="summary_lang">
-                        <option value="bilingual"{" selected" if lg == "bilingual" else ""}>Bilingual</option>
-                        <option value="en"{" selected" if lg == "en" else ""}>English</option>
-                        <option value="zh-HK"{" selected" if lg == "zh-HK" else ""}>繁體中文</option>
-                      </select>
-                      <button type="submit" class="btn">Save</button>
+                      <input type="text" name="room_name" value="{esc(c["room_name"])}" placeholder="Room Name (e.g. Interview Room 1)" style="width:240px"/>
+                      <input type="text" name="protect_camera_id" value="{esc(c.get("protect_camera_id") or "")}" placeholder="Optional Protect 24-hex Camera ID" style="width:240px"/>
+                      <button type="submit" class="btn sm">Save</button>
                     </form>
                   </td>
                 </tr>
                 """)
 
-            def_lang = st.get("default_summary_lang", "bilingual")
             body = f"""
             <div class="card">
               <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:10px">
                 <div>
-                  <h2 style="margin:0">Camera Room Labels &amp; Daily Report Scope · 鏡頭房間名稱與報告範圍</h2>
-                  <div class="muted">Every camera's speech transcripts &amp; actions are copied passively into SQLite (0 extra video processes, 0 MP4 duplication). Assign friendly room names below.</div>
+                  <h2 style="margin:0">Camera Room Labels &amp; Daily Report Scope</h2>
+                  <div class="muted">Whisper Large-v3 automatically detects whatever language is spoken (100+ languages) for raw transcripts; all 15-minute and 1-hour reports are generated in English.</div>
                 </div>
                 <form method="post" action="/settings/backfill" style="margin:0">
                   <input type="hidden" name="csrf_token" value="{esc(csrf)}"/>
@@ -960,13 +1424,13 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                 </form>
               </div>
               <table>
-                <thead><tr><th>Camera ID &amp; Records</th><th colspan="4">Room Display Name &amp; Language</th></tr></thead>
-                <tbody>{"".join(cam_rows) or '<tr><td colspan="5" class="muted">No cameras discovered yet.</td></tr>'}</tbody>
+                <thead><tr><th>Camera ID &amp; Records</th><th colspan="3">Room Display Name &amp; Optional Protect ID Link</th></tr></thead>
+                <tbody>{"".join(cam_rows) or '<tr><td colspan="4" class="muted">No cameras discovered yet.</td></tr>'}</tbody>
               </table>
             </div>
 
             <div class="card">
-              <h2>15m → 1h Automatic Rollup &amp; Daily Schedule · 自動每15分鐘／每小時摘要排程</h2>
+              <h2>Automatic 15m → 1h English Rollup &amp; Daily Schedule</h2>
               <form method="post" action="/settings/global">
                 <input type="hidden" name="csrf_token" value="{esc(csrf)}"/>
                 <div class="row" style="margin-bottom:12px">
@@ -980,38 +1444,30 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                   <div class="field">
                     <label>Auto-Assemble Daily Report</label>
                     <select name="daily_auto_enabled">
-                      <option value="1"{" selected" if st.get("daily_auto_enabled", "1") == "1" else ""}>Enabled (自動生成)</option>
-                      <option value="0"{" selected" if st.get("daily_auto_enabled") == "0" else ""}>Disabled (手動)</option>
+                      <option value="1"{" selected" if st.get("daily_auto_enabled", "1") == "1" else ""}>Enabled</option>
+                      <option value="0"{" selected" if st.get("daily_auto_enabled") == "0" else ""}>Disabled</option>
                     </select>
                   </div>
                   <div class="field">
                     <label>Daily Report Time (HH:MM)</label>
                     <input type="time" name="daily_report_time" value="{esc(st.get("daily_report_time", "23:55"))}" required/>
                   </div>
-                  <div class="field">
-                    <label>Default Summary Language</label>
-                    <select name="default_summary_lang">
-                      <option value="bilingual"{" selected" if def_lang == "bilingual" else ""}>Bilingual (EN + 繁體中文)</option>
-                      <option value="en"{" selected" if def_lang == "en" else ""}>English</option>
-                      <option value="zh-HK"{" selected" if def_lang == "zh-HK" else ""}>繁體中文</option>
-                    </select>
-                  </div>
                 </div>
                 <div class="field" style="margin-bottom:12px">
                   <label>Official Room Consent Banner (printed on Management &amp; Participant Transcript Copies)</label>
                   <textarea name="default_consent_notice" rows="2">{esc(st.get("default_consent_notice", iv_lib.DEFAULT_CONSENT_NOTICE))}</textarea>
                 </div>
-                <button type="submit" class="btn">Save Schedule &amp; Policy · 儲存設定</button>
+                <button type="submit" class="btn">Save Schedule &amp; Policy</button>
               </form>
             </div>
 
             <div class="card">
-              <h2>Change Portal PIN / Password · 更改登入密碼</h2>
+              <h2>Change Portal PIN / Password</h2>
               <form method="post" action="/settings/pin" class="row">
                 <input type="hidden" name="csrf_token" value="{esc(csrf)}"/>
                 <div class="field"><label>New PIN / Password (4–64 chars)</label><input type="password" name="new_pin" minlength="4" maxlength="64" required/></div>
                 <div class="field"><label>Confirm New PIN / Password</label><input type="password" name="confirm_pin" minlength="4" maxlength="64" required/></div>
-                <button type="submit" class="btn sec">Update PIN · 更新密碼</button>
+                <button type="submit" class="btn sec">Update PIN</button>
               </form>
             </div>
             """
@@ -1044,7 +1500,7 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                     return
                 tok, _ = portal.sessions.create_session()
                 cookie = f"{SESSION_COOKIE}={tok}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_TTL_SECONDS}"
-                self._redirect("/daily?" + urlencode({"msg": "Portal PIN configured."}), extra_headers={"Set-Cookie": cookie})
+                self._redirect("/timeline?" + urlencode({"msg": "Portal PIN configured."}), extra_headers={"Set-Cookie": cookie})
                 return
 
             if route == "/login":
@@ -1057,7 +1513,7 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                     portal.sessions.clear_failures(ip)
                     tok, _ = portal.sessions.create_session()
                     cookie = f"{SESSION_COOKIE}={tok}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_TTL_SECONDS}"
-                    self._redirect("/daily", extra_headers={"Set-Cookie": cookie})
+                    self._redirect("/timeline", extra_headers={"Set-Cookie": cookie})
                 else:
                     lock_s = portal.sessions.record_failure(ip)
                     msg = f"Invalid PIN. Locked for {lock_s}s." if lock_s else "Invalid PIN or password."
@@ -1081,19 +1537,18 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                 date_str = form.get("date", "").strip() or dt.datetime.now().astimezone().strftime("%Y-%m-%d")
                 bucket = 15 if form.get("bucket") == "15" else 60
                 cam = form.get("camera", "ALL").strip() or "ALL"
-                lang = form.get("lang", "bilingual").strip()
                 try:
                     iv_lib.generate_daily_report(
                         portal.store,
                         date_str=date_str,
                         bucket_minutes=bucket,
                         camera_id=cam,
-                        summary_lang=lang,
+                        summary_lang="en",
                         llm_fn=portal.llm_fn,
                     )
                     self._redirect("/daily?" + urlencode({
-                        "date": date_str, "camera": cam, "bucket": str(bucket), "lang": lang,
-                        "msg": f"Generated {bucket}-minute daily report for {date_str}.",
+                        "date": date_str, "camera": cam, "bucket": str(bucket),
+                        "msg": f"Generated {bucket}-minute English daily report for {date_str}.",
                     }))
                 except Exception as exc:
                     self._redirect("/daily?" + urlencode({"date": date_str, "err": str(exc)}))
@@ -1113,14 +1568,14 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                         start_ms=s_ms,
                         end_ms=e_ms,
                         bucket_minutes=bucket,
-                        summary_lang=form.get("lang", "bilingual"),
+                        summary_lang="en",
                         title=form.get("title", ""),
                         explicit_parties=parties,
                         llm_fn=portal.llm_fn,
                     )
                     self._redirect("/adhoc?" + urlencode({
                         "report_id": rep["report_id"],
-                        "msg": "Report & Participant Transcript Copy generated.",
+                        "msg": "English Report & Verbatim Transcript Copy generated.",
                     }))
                 except Exception as exc:
                     self._redirect("/adhoc?" + urlencode({"err": str(exc)}))
@@ -1128,10 +1583,10 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
 
             if route == "/live/rollup":
                 cam = form.get("camera", "ALL").strip()
-                stats = iv_lib.run_periodic_rollups(portal.store, lookback_hours=24, llm_fn=portal.llm_fn)
+                stats = iv_lib.run_periodic_rollups(portal.store, lookback_hours=24, summary_lang="en", llm_fn=portal.llm_fn)
                 self._redirect("/live?" + urlencode({
                     "camera": cam,
-                    "msg": f"Completed rollup across {stats['cameras']} active camera(s): {stats['slots_15m']} x 15m summaries -> {stats['slots_1h']} x 1h rollups.",
+                    "msg": f"Completed English rollup across {stats['cameras']} active camera(s): {stats['slots_15m']} x 15m summaries -> {stats['slots_1h']} x 1h rollups.",
                 }))
                 return
 
@@ -1178,7 +1633,7 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                         cid,
                         room_name=form.get("room_name", "").strip() or None,
                         enabled=(form.get("enabled") == "1"),
-                        summary_lang=form.get("summary_lang", "bilingual"),
+                        summary_lang="en",
                         protect_camera_id=form.get("protect_camera_id", "").strip() or None,
                     )
                 self._redirect("/settings?" + urlencode({"msg": f"Saved camera settings for {cid}."}))
@@ -1196,7 +1651,7 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                     "rollup_auto_enabled": "1" if form.get("rollup_auto_enabled") == "1" else "0",
                     "daily_auto_enabled": "1" if form.get("daily_auto_enabled") == "1" else "0",
                     "daily_report_time": form.get("daily_report_time", "23:55").strip() or "23:55",
-                    "default_summary_lang": form.get("default_summary_lang", "bilingual"),
+                    "default_summary_lang": "en",
                     "default_consent_notice": form.get("default_consent_notice", "").strip() or iv_lib.DEFAULT_CONSENT_NOTICE,
                 })
                 self._redirect("/settings?" + urlencode({"msg": "Saved 15m->1h rollup & daily report schedule."}))
@@ -1236,7 +1691,7 @@ def build_server(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Keystone Per-Camera Transcript & 15m->1h Report Web Portal")
+    parser = argparse.ArgumentParser(description="Keystone Per-Camera Zoom Timeline & English 15m->1h Report Web Portal")
     parser.add_argument("--keystone-dir", default="", help="Keystone root directory (default: $KEYSTONE_DIR or /opt/keystone)")
     parser.add_argument("--bind", default=os.environ.get("KEYSTONE_INTERVIEW_BIND", "0.0.0.0"), help="Listen address (default: 0.0.0.0)")
     parser.add_argument("--port", type=int, default=int(os.environ.get("KEYSTONE_INTERVIEW_PORT", "8090")), help="TCP port (default: 8090)")
@@ -1258,7 +1713,7 @@ def main(argv: list[str] | None = None) -> int:
         start_scheduler=not args.no_scheduler,
     )
     LOG.info(
-        "Keystone Transcript & Action Report Portal listening on http://%s:%d (DB: %s)",
+        "Keystone Camera Timeline & Report Portal listening on http://%s:%d (DB: %s)",
         args.bind,
         args.port,
         paths.db_path,

@@ -645,7 +645,7 @@ class ApplianceMeta:
     static_gateway: str = ""
     static_dns: str = "1.1.1.1, 8.8.8.8"
     interview_portal_enabled: bool = True
-    interview_summary_lang: str = "bilingual"
+    interview_summary_lang: str = "en"
 
 
 def load_appliance_meta(paths: AppliancePaths) -> ApplianceMeta:
@@ -733,7 +733,7 @@ class ApplianceSettings:
     static_gateway: str = ""
     static_dns: str = "1.1.1.1, 8.8.8.8"
     interview_portal_enabled: bool = True
-    interview_summary_lang: str = "bilingual"
+    interview_summary_lang: str = "en"
     ssh_enabled: bool = True
     web_lan_enabled: bool = False
 
@@ -783,7 +783,7 @@ class ApplianceSettings:
     retroactive_processing: bool = True
     search_language: str = "en"
     interview_portal_enabled: bool = True
-    interview_summary_lang: str = "bilingual"
+    interview_summary_lang: str = "en"
 
     # 8. Security & Power Button
     setup_completed: bool = False
@@ -941,8 +941,8 @@ def load_all_settings(paths: AppliancePaths) -> ApplianceSettings:
         interview_portal_enabled=bool(meta.interview_portal_enabled),
         interview_summary_lang=(
             str(meta.interview_summary_lang)
-            if str(meta.interview_summary_lang) in ("bilingual", "en", "zh-HK")
-            else "bilingual"
+            if str(meta.interview_summary_lang) in ("en", "bilingual", "zh-HK")
+            else "en"
         ),
         setup_completed=meta.setup_completed,
         pin_enabled=meta.pin_enabled,
@@ -1640,7 +1640,7 @@ def save_all_settings(paths: AppliancePaths, s: ApplianceSettings, *, check_netw
     meta.static_dns = s.static_dns.strip()
     meta.interview_portal_enabled = bool(s.interview_portal_enabled)
     meta.interview_summary_lang = (
-        s.interview_summary_lang if s.interview_summary_lang in ("bilingual", "en", "zh-HK") else "bilingual"
+        s.interview_summary_lang if s.interview_summary_lang in ("en", "bilingual", "zh-HK") else "en"
     )
     save_appliance_meta(paths, meta)
 

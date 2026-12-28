@@ -47,7 +47,7 @@ def main(argv: list[str] | None = None) -> int:
     p_en = sub.add_parser("label-room", aliases=["enable-room"], help="Name a camera/room and include it in daily reports")
     p_en.add_argument("camera_id", help="Camera MAC or Protect ID")
     p_en.add_argument("--name", default="", help="Friendly room name (e.g. 'Interview Room 1')")
-    p_en.add_argument("--lang", default="bilingual", choices=iv_lib.SUMMARY_LANGUAGES)
+    p_en.add_argument("--lang", default="en", choices=iv_lib.SUMMARY_LANGUAGES)
     p_en.add_argument("--protect-id", default="", help="Optional Protect 24-hex camera ID to merge with MAC")
 
     p_dis = sub.add_parser("exclude-room", aliases=["disable-room"], help="Exclude a camera from ALL-rooms daily reports")

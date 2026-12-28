@@ -47,13 +47,12 @@ PBKDF2_ITERATIONS = 200_000
 SLOT_15M_MS = 15 * 60_000
 SLOT_1H_MS = 60 * 60_000
 
-SUMMARY_LANGUAGES = ("bilingual", "en", "zh-HK")
+SUMMARY_LANGUAGES = ("en", "bilingual", "zh-HK")
 VALID_BUCKETS = (15, 60, 0)  # 15 = 15-min summaries, 60 = 1-hour (from 15m), 0 = single ad-hoc window
 
 DEFAULT_CONSENT_NOTICE = (
     "CONSENTED RECORDING NOTICE: All parties entering this interview room have agreed to recording "
-    "for official record and participant copy purposes (video retained on UniFi Protect DVR). / "
-    "同意錄影錄音聲明：所有進入本會談室之人士均已同意進行錄影及錄音，以作正式紀錄及提供副本之用（影像儲存於 UniFi Protect DVR）。"
+    "for official record and participant copy purposes (video retained on UniFi Protect DVR)."
 )
 
 _HALLUCINATION_PHRASES = frozenset({
@@ -236,7 +235,7 @@ class InterviewStore:
                     camera_id TEXT PRIMARY KEY,
                     room_name TEXT NOT NULL,
                     enabled INTEGER NOT NULL DEFAULT 1,
-                    summary_lang TEXT NOT NULL DEFAULT 'bilingual',
+                    summary_lang TEXT NOT NULL DEFAULT 'en',
                     consent_notice TEXT NOT NULL DEFAULT '',
                     protect_camera_id TEXT NOT NULL DEFAULT '',
                     updated_ms INTEGER NOT NULL
@@ -359,7 +358,7 @@ class InterviewStore:
                 "daily_report_time": "23:55",
                 "daily_auto_enabled": "1",
                 "rollup_auto_enabled": "1",
-                "default_summary_lang": "bilingual",
+                "default_summary_lang": "en",
                 "default_consent_notice": DEFAULT_CONSENT_NOTICE,
                 "portal_lan_enabled": "1",
             }
@@ -507,9 +506,9 @@ class InterviewStore:
         st = self.get_settings()
         eff_name = (room_name if room_name is not None else existing.get("room_name") or f"Camera {cid}").strip() or f"Camera {cid}"
         eff_enabled = int(bool(enabled)) if enabled is not None else int(existing.get("enabled", 1))
-        lang = (summary_lang if summary_lang is not None else existing.get("summary_lang") or st.get("default_summary_lang") or "bilingual")
+        lang = (summary_lang if summary_lang is not None else existing.get("summary_lang") or st.get("default_summary_lang") or "en")
         if lang not in SUMMARY_LANGUAGES:
-            lang = "bilingual"
+            lang = "en"
         notice = consent_notice if consent_notice is not None else str(existing.get("consent_notice") or "")
         pid = normalize_camera_id(protect_camera_id) if protect_camera_id else str(existing.get("protect_camera_id") or "")
         if pid == "UNKNOWN":
@@ -1011,7 +1010,7 @@ def discover_cameras(
     timeout: float = 2.5,
 ) -> list[dict[str, Any]]:
     by_id: dict[str, dict[str, Any]] = {}
-    default_lang = store.get_setting("default_summary_lang", "bilingual")
+    default_lang = store.get_setting("default_summary_lang", "en")
 
     with contextlib.closing(store._connect()) as conn:
         tr_counts = {
@@ -1207,13 +1206,16 @@ def detect_ollama_settings(keystone_dir: Path) -> tuple[str, str]:
 
 
 def _language_instruction(summary_lang: str) -> str:
-    if summary_lang == "en":
-        return "Write every summary field in clear, professional English."
     if summary_lang == "zh-HK":
-        return "請使用清晰專業的繁體中文（香港／商務書面語）撰寫所有摘要內容。"
+        return "Write every summary field in clear, professional Traditional Chinese."
+    if summary_lang == "bilingual":
+        return (
+            "Write every summary field BILINGUALLY in both English AND Traditional Chinese "
+            "separated by ' / ' (format: '<English summary> / <Traditional Chinese summary>')."
+        )
     return (
-        "Write every summary field BILINGUALLY in both English AND Traditional Chinese (繁體中文) "
-        "separated by ' / ' (format: '<English summary> / <繁體中文摘要>')."
+        "Regardless of which spoken language(s) appear in the raw transcript (auto-detected across 100+ languages), "
+        "translate and write every 15-minute, 1-hour, and executive summary field in clear, professional English."
     )
 
 
@@ -1320,7 +1322,7 @@ def _resolve_parties_for_slot(
             saw_person = True
 
     if not found and saw_person:
-        found.append("Unidentified Party (Person Present / 在場訪客)")
+        found.append("Unidentified Party (Person Present)")
     return found
 
 
@@ -1331,31 +1333,16 @@ def _deterministic_slot_summary(
 ) -> tuple[str, list[str]]:
     if not transcripts and not actions:
         return ("No activity recorded.", [])
-    action_summary = "; ".join(actions[:4]) if actions else (
-        "會談進行中" if summary_lang == "zh-HK"
-        else "Active room session" if summary_lang == "en"
-        else "Active room session / 會談進行中"
-    )
+    action_summary = "; ".join(actions[:4]) if actions else "Active room session"
     if not transcripts:
-        if summary_lang == "zh-HK":
-            topics = ["未錄得清晰語音對話（僅偵測到人員在場／動作）。"]
-        elif summary_lang == "en":
-            topics = ["No audible speech recorded during this slot (visual occupancy/actions only)."]
-        else:
-            topics = ["No audible speech recorded (visual occupancy only) / 未錄得語音對話（僅有畫面動作紀錄）。"]
-        return action_summary, topics
+        return action_summary, ["No audible speech recorded during this slot (visual occupancy/actions only)."]
 
     langs = sorted({str(t.get("language") or "auto") for t in transcripts if t.get("language")})
     full_text = " ".join(str(t["text"]) for t in transcripts)
     sentences = [s.strip() for s in re.split(r"(?<=[.!?。！？])\s+", full_text) if s.strip()]
     excerpts = sentences[:3] if sentences else [full_text[:220]]
     lang_badge = f" [{', '.join(langs)}]" if langs else ""
-    if summary_lang == "zh-HK":
-        topics = [f"錄得 {len(transcripts)} 段對話{lang_badge}：{ex[:180]}" for ex in excerpts]
-    elif summary_lang == "en":
-        topics = [f"Recorded {len(transcripts)} speech segment(s){lang_badge}: {ex[:180]}" for ex in excerpts]
-    else:
-        topics = [f"Speech ({len(transcripts)} segs{lang_badge}) / 對話摘要: {ex[:180]}" for ex in excerpts]
+    topics = [f"Recorded {len(transcripts)} speech segment(s){lang_badge}: {ex[:180]}" for ex in excerpts]
     return action_summary, topics
 
 
@@ -1673,9 +1660,9 @@ def run_periodic_rollups(
 ) -> dict[str, int]:
     """Process all completed 15-minute summaries and completed 1-hour (from 15m) summaries."""
     cur_ms = int(up_to_ms if up_to_ms is not None else now_ms())
-    lang = summary_lang or store.get_setting("default_summary_lang", "bilingual")
+    lang = summary_lang or store.get_setting("default_summary_lang", "en")
     if lang not in SUMMARY_LANGUAGES:
-        lang = "bilingual"
+        lang = "en"
 
     last_closed_15m_start = floor_slot_ms(cur_ms, SLOT_15M_MS) - SLOT_15M_MS
     window_start = floor_slot_ms(cur_ms - max(1, lookback_hours) * SLOT_1H_MS, SLOT_1H_MS)
@@ -1810,15 +1797,7 @@ def synthesize_camera_buckets(
                 all_parties.append(p)
 
     if not buckets:
-        if summary_lang == "zh-HK":
-            exec_sum = f"{room_name} 於指定時段內未有訪客進入或對話紀錄。"
-        elif summary_lang == "en":
-            exec_sum = f"No room occupancy, physical actions, or conversations were recorded in {room_name} during this period."
-        else:
-            exec_sum = (
-                f"No occupancy or conversations recorded in {room_name} during this period. / "
-                f"{room_name} 於此段時間內未有訪客進入或對話紀錄。"
-            )
+        exec_sum = f"No room occupancy, physical actions, or conversations were recorded in {room_name} during this period."
         return [], all_parties, exec_sum
 
     # Executive summary rolls up from the 1-hour summaries (built from 15m summaries)
@@ -1903,9 +1882,9 @@ def render_transcript_txt(
     out = [
         "=" * 78,
         title,
-        f"Room / 會談室: {room_name}",
-        f"Period / 時段: {fmt_datetime(start_ms)} -> {fmt_datetime(end_ms)}",
-        f"Parties / 參與方: {', '.join(parties) if parties else 'N/A'}",
+        f"Room: {room_name}",
+        f"Period: {fmt_datetime(start_ms)} -> {fmt_datetime(end_ms)}",
+        f"Parties: {', '.join(parties) if parties else 'N/A'}",
         "-" * 78,
         consent_notice or DEFAULT_CONSENT_NOTICE,
         "=" * 78,
@@ -1945,7 +1924,7 @@ def render_report_markdown(report: dict[str, Any], *, consent_notice: str) -> st
         f"- **Granularity:** {gran}",
         f"- **Parties Observed / Tagged:** {', '.join(report.get('parties') or []) or 'None recorded'}",
         "",
-        "## Executive Summary / 管理層總結",
+        "## Executive Summary",
         "",
         report.get("executive_summary") or "(none)",
         "",
@@ -1982,9 +1961,9 @@ def render_report_html(
 ) -> str:
     esc = html.escape
     b_min = int(report["bucket_minutes"])
-    gran = "15-Minute Summary Breakdown / 每15分鐘摘要" if b_min == 15 else (
-        "1-Hour Rollup (from 15-Min Summaries) / 每1小時匯總（由15分鐘摘要合成）" if b_min == 60
-        else "Session Record / 單次會談完整紀錄"
+    gran = "15-Minute Summary Breakdown" if b_min == 15 else (
+        "1-Hour Rollup (Synthesized from 15-Minute Summaries)" if b_min == 60
+        else "Unified Session Record"
     )
     parties = report.get("parties") or []
     buckets = report.get("buckets") or []
@@ -2002,7 +1981,7 @@ def render_report_html(
                 f"<li><strong>{esc(str(s['slot_label']))}:</strong> {esc('; '.join(str(x) for x in (s.get('topics') or [])))}</li>"
                 for s in b["sub_15m_summaries"]
             )
-            sub15_html = f'<div style="margin-bottom:10px"><h4>Source 15-Minute Summaries / 所屬15分鐘摘要明細</h4><ul>{s15_items}</ul></div>'
+            sub15_html = f'<div style="margin-bottom:10px"><h4>Source 15-Minute Summaries</h4><ul>{s15_items}</ul></div>'
 
         tr_rows = "".join(
             f'<div class="tr-line"><span class="tr-ts">{esc(str(s["clock"]))}</span>'
@@ -2021,17 +2000,17 @@ def render_report_html(
         cards_html.append(
             f'<section class="slot-card" id="slot-{idx}">'
             f'<div class="slot-head"><div><h3>{esc(str(b["slot_label"]))} · {esc(str(b.get("room_name") or b["camera_id"]))}</h3>'
-            f'<div class="slot-sub">Actions / 動作觀察: {esc(str(b.get("actions_summary") or "—"))}</div></div>'
+            f'<div class="slot-sub">Observed Actions: {esc(str(b.get("actions_summary") or "—"))}</div></div>'
             f'<div class="slot-parties">{p_badges}</div></div>'
-            f'<div class="slot-grid"><div><h4>Topics &amp; Key Points / 討論主題與重點</h4><ul>{t_items}</ul></div>'
-            + (f'<div><h4>Observed Action Log / 現場動作時間軸</h4><ul class="act-list">{a_items}</ul></div>' if a_items else "")
+            f'<div class="slot-grid"><div><h4>Topics &amp; Key Points (English Summary)</h4><ul>{t_items}</ul></div>'
+            + (f'<div><h4>Observed Action Log</h4><ul class="act-list">{a_items}</ul></div>' if a_items else "")
             + "</div>"
             + sub15_html
             + (
-                f'<details open class="tr-box"><summary>Verbatim Transcript / 逐字對話紀錄 ({int(b.get("transcript_count") or 0)} segments)</summary>'
+                f'<details open class="tr-box"><summary>Raw Verbatim Transcript ({int(b.get("transcript_count") or 0)} segments)</summary>'
                 f'<div class="tr-body">{tr_rows}</div></details>'
                 if tr_rows
-                else '<div class="muted no-tr">No audible conversation recorded in this slot / 此時段未錄得語音對話。</div>'
+                else '<div class="muted no-tr">No audible conversation recorded in this slot.</div>'
             )
             + "</section>"
         )
@@ -2040,17 +2019,17 @@ def render_report_html(
     if participant_copy:
         sign_html = """
         <section class="sign-box">
-          <h3>Participant Copy &amp; Recording Acknowledgement / 會談紀錄副本確認欄</h3>
-          <p class="muted">All attendees confirmed prior consent to recording upon entering the interview room (video retained on UniFi Protect DVR). / 與會各方於進入會談室時均已知悉並同意錄影及錄音（影像儲存於 UniFi Protect DVR）。</p>
+          <h3>Participant Copy &amp; Recording Acknowledgement</h3>
+          <p class="muted">All attendees confirmed prior consent to recording upon entering the interview room (video retained on UniFi Protect DVR).</p>
           <div class="sign-grid">
-            <div><div class="sign-line"></div><span>Party A Name &amp; Signature / 甲方簽署及日期</span></div>
-            <div><div class="sign-line"></div><span>Party B Name &amp; Signature / 乙方簽署及日期</span></div>
+            <div><div class="sign-line"></div><span>Party A Name, Signature &amp; Date</span></div>
+            <div><div class="sign-line"></div><span>Party B Name, Signature &amp; Date</span></div>
           </div>
         </section>
         """
 
     empty_html = (
-        '<div class="empty-box">No occupied interview sessions or speech segments were recorded in this window. / 指定時段內未有會談或對話紀錄。</div>'
+        '<div class="empty-box">No occupied interview sessions or speech segments were recorded in this window.</div>'
         if not buckets else ""
     )
 
@@ -2117,23 +2096,23 @@ def render_report_html(
 <body>
 <div class="page">
   <div class="toolbar no-print">
-    <span class="muted">{esc("Participant Official Transcript Copy / 與會者正式對話紀錄副本" if participant_copy else "Management Compliance Report / 管理層會談報告")}</span>
-    <button class="btn" onclick="window.print()">Print / Save as PDF (列印 / 儲存 PDF)</button>
+    <span class="muted">{esc("Participant Official Transcript Copy" if participant_copy else "Management Compliance Report")}</span>
+    <button class="btn" onclick="window.print()">Print / Save as PDF</button>
   </div>
   <div class="consent">{esc(consent_notice or DEFAULT_CONSENT_NOTICE)}</div>
   <h1>{esc(str(report["title"]))}</h1>
   <div class="meta-grid">
-    <div><strong>Room / 會談室:</strong><br/>{esc(str(report.get("room_name") or report["camera_id"]))} (<code>{esc(str(report["camera_id"]))}</code>)</div>
-    <div><strong>Time Range / 時段:</strong><br/>{esc(fmt_datetime(int(report["start_ms"])))}<br/>→ {esc(fmt_datetime(int(report["end_ms"])))}</div>
-    <div><strong>Granularity / 時間單位:</strong><br/>{esc(gran)} ({len(buckets)} active slots, {total_segs} speech segs)</div>
-    <div><strong>Parties / 參與方:</strong><br/>{"".join(f'<span class="badge party">{esc(str(p))}</span>' for p in parties) or '<span class="muted">None tagged</span>'}</div>
+    <div><strong>Room / Camera:</strong><br/>{esc(str(report.get("room_name") or report["camera_id"]))} (<code>{esc(str(report["camera_id"]))}</code>)</div>
+    <div><strong>Time Range:</strong><br/>{esc(fmt_datetime(int(report["start_ms"])))}<br/>→ {esc(fmt_datetime(int(report["end_ms"])))}</div>
+    <div><strong>Granularity:</strong><br/>{esc(gran)} ({len(buckets)} active slots, {total_segs} speech segs)</div>
+    <div><strong>Parties:</strong><br/>{"".join(f'<span class="badge party">{esc(str(p))}</span>' for p in parties) or '<span class="muted">None tagged</span>'}</div>
   </div>
 
-  <div class="exec-box"><h2>Executive Summary / 管理層重點總結</h2>{esc(str(report.get("executive_summary") or ""))}</div>
+  <div class="exec-box"><h2>Executive Summary</h2>{esc(str(report.get("executive_summary") or ""))}</div>
 
-  {('<h2>Schedule Overview / 時段總覽</h2><table><thead><tr><th>Slot</th><th>Room</th><th>Parties</th><th>Topics Discussed</th><th>Speech</th></tr></thead><tbody>' + "".join(slot_rows_html) + "</tbody></table>") if slot_rows_html else ""}
+  {('<h2>Schedule Overview</h2><table><thead><tr><th>Slot</th><th>Room</th><th>Parties</th><th>Topics Discussed</th><th>Speech</th></tr></thead><tbody>' + "".join(slot_rows_html) + "</tbody></table>") if slot_rows_html else ""}
 
-  <h2>Detailed Slot Actions &amp; Verbatim Transcript / 詳細動作與逐字稿</h2>
+  <h2>Detailed Slot Actions &amp; Verbatim Transcript</h2>
   {empty_html}
   {"".join(cards_html)}
   {sign_html}
@@ -2177,9 +2156,9 @@ def generate_daily_report(
         raise ValueError("Daily report bucket_minutes must be 15 or 60")
     target_date = (date_str or dt.datetime.now().astimezone().strftime("%Y-%m-%d")).strip()
     start_ms, end_ms = day_bounds_ms(target_date)
-    lang = summary_lang or store.get_setting("default_summary_lang", "bilingual")
+    lang = summary_lang or store.get_setting("default_summary_lang", "en")
     if lang not in SUMMARY_LANGUAGES:
-        lang = "bilingual"
+        lang = "en"
 
     cams = discover_cameras(store)
     if camera_id and camera_id.upper() != "ALL":
@@ -2192,7 +2171,7 @@ def generate_daily_report(
         enabled_cams = [c for c in cams if c["enabled"]]
         pool = enabled_cams if enabled_cams else cams
         selected = [(c["camera_id"], c["room_name"], c.get("consent_notice") or "") for c in pool]
-        scope_id, scope_name = "ALL", "All Cameras / 全部鏡頭"
+        scope_id, scope_name = "ALL", "All Cameras"
 
     combined_buckets: list[dict[str, Any]] = []
     combined_parties: list[str] = []
@@ -2223,7 +2202,7 @@ def generate_daily_report(
     exec_summary = (
         "\n\n".join(exec_parts)
         if exec_parts
-        else f"No active interview sessions or transcripts recorded across {len(selected)} camera(s) on {target_date}. / {target_date} 全日未錄得會談對話活動。"
+        else f"No active interview sessions or transcripts recorded across {len(selected)} camera(s) on {target_date}."
     )
 
     report_id = f"daily-{target_date}-{safe_slug(scope_id.lower())}-{bucket_minutes}m"
@@ -2285,9 +2264,9 @@ def generate_adhoc_report(
     room = store.get_room(cid)
     cams = discover_cameras(store)
     rname = lookup_room_name(store, cid, cams)
-    lang = summary_lang or (room or {}).get("summary_lang") or store.get_setting("default_summary_lang", "bilingual")
+    lang = summary_lang or (room or {}).get("summary_lang") or store.get_setting("default_summary_lang", "en")
     if lang not in SUMMARY_LANGUAGES:
-        lang = "bilingual"
+        lang = "en"
     notice_text = (room or {}).get("consent_notice") or store.get_setting("default_consent_notice", DEFAULT_CONSENT_NOTICE)
 
     buckets, parties, exec_summary = synthesize_camera_buckets(
@@ -2367,3 +2346,233 @@ def generate_adhoc_report(
     record["zip_rel_path"] = str(zip_p.resolve().relative_to(iv_root))
     store.save_report(record)
     return record
+
+
+# ---------------------------------------------------------------------------
+# Per-Camera 3-Level Semantic Zoom Timeline (1h Default -> 15m -> Raw Script)
+# ---------------------------------------------------------------------------
+
+def list_available_dates(store: InterviewStore, *, limit: int = 14) -> list[dict[str, Any]]:
+    """Return recent local calendar dates that have transcripts or timeline actions."""
+    today = dt.datetime.now().astimezone().strftime("%Y-%m-%d")
+    by_day: dict[str, dict[str, int]] = {today: {"speech": 0, "actions": 0}}
+    with contextlib.closing(store._connect()) as conn:
+        for r in conn.execute("SELECT start_ms FROM transcript_segments ORDER BY start_ms DESC LIMIT 5000").fetchall():
+            d = _local_dt(int(r["start_ms"])).strftime("%Y-%m-%d")
+            rec = by_day.setdefault(d, {"speech": 0, "actions": 0})
+            rec["speech"] += 1
+        for r in conn.execute("SELECT start_ms FROM timeline_events ORDER BY start_ms DESC LIMIT 5000").fetchall():
+            d = _local_dt(int(r["start_ms"])).strftime("%Y-%m-%d")
+            rec = by_day.setdefault(d, {"speech": 0, "actions": 0})
+            rec["actions"] += 1
+
+    ordered = sorted(by_day.items(), key=lambda kv: kv[0], reverse=True)[: max(1, int(limit))]
+    return [{"date": d, "speech_count": v["speech"], "action_count": v["actions"]} for d, v in ordered]
+
+
+def build_day_timeline_payload(
+    store: InterviewStore,
+    *,
+    date_str: str | None = None,
+    camera_id: str = "ALL",
+    summary_lang: str | None = None,
+    refresh_llm: bool = False,
+    llm_fn: Callable[..., str | None] | None = None,
+) -> dict[str, Any]:
+    """Return 3-tier per-camera timeline data (1h summaries, 15m summaries, and raw script) for one day."""
+    target_date = (date_str or dt.datetime.now().astimezone().strftime("%Y-%m-%d")).strip()
+    day_start_ms, day_end_ms = day_bounds_ms(target_date)
+    lang = summary_lang or store.get_setting("default_summary_lang", "en")
+    if lang not in SUMMARY_LANGUAGES:
+        lang = "en"
+
+    cams = discover_cameras(store)
+    if camera_id and camera_id.upper() != "ALL":
+        cid_target = store.resolve_canonical_camera_id(camera_id)
+        selected_cams = [c for c in cams if c["camera_id"] == cid_target]
+        if not selected_cams:
+            selected_cams = [{
+                "camera_id": cid_target,
+                "room_name": lookup_room_name(store, cid_target, cams),
+                "enabled": True,
+                "summary_lang": lang,
+            }]
+    else:
+        selected_cams = [c for c in cams if c["enabled"]] or cams
+
+    cameras_out: list[dict[str, Any]] = []
+    for c in selected_cams:
+        cid = str(c["camera_id"])
+        rname = str(c["room_name"])
+        cam_lang = lang
+        events, transcripts, aliases = store.query_window(cid, day_start_ms, day_end_ms)
+
+        if refresh_llm and (events or transcripts):
+            for h_start, _ in build_aligned_slots(day_start_ms, day_end_ms, 60):
+                ensure_1h_summary_from_15m(
+                    store,
+                    camera_id=cid,
+                    hour_start_ms=h_start,
+                    summary_lang=cam_lang,
+                    room_name=rname,
+                    llm_fn=llm_fn,
+                )
+
+        cached_15m = {
+            int(r["slot_start_ms"]): r
+            for r in store.list_15m_summaries(cid, day_start_ms, day_end_ms, cam_lang)
+        }
+        with contextlib.closing(store._connect()) as conn:
+            cached_1h = {
+                int(r["hour_start_ms"]): dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM summaries_1h "
+                    "WHERE camera_id = ? AND summary_lang = ? AND hour_end_ms >= ? AND hour_start_ms <= ? "
+                    "ORDER BY hour_start_ms ASC",
+                    (cid, cam_lang, day_start_ms, day_end_ms),
+                ).fetchall()
+            }
+
+        def _quarter_idx(ts_ms: int) -> int:
+            d = _local_dt(ts_ms)
+            return max(0, min(95, d.hour * 4 + (d.minute // 15)))
+
+        # Build Level 2: 15-Minute Summary Slots (using cached summaries_15m, plus instant live fallback for open slots)
+        slots_15m_out: list[dict[str, Any]] = []
+        slots_15m_by_hour: dict[int, list[dict[str, Any]]] = {}
+        for q_idx, (s_start, s_end) in enumerate(build_aligned_slots(day_start_ms, day_end_ms, 15)):
+            s_ev = [e for e in events if int(e["end_ms"]) >= s_start and int(e["start_ms"]) <= s_end]
+            s_tr = [t for t in transcripts if int(t["end_ms"]) >= s_start and int(t["start_ms"]) <= s_end]
+            c15 = cached_15m.get(s_start)
+            if c15 is None and not s_ev and not s_tr:
+                continue
+            h_idx = q_idx // 4
+            label = f"{fmt_clock(s_start)} – {fmt_clock(s_end + 1)}"
+            if c15 is not None:
+                parties = json.loads(str(c15.get("parties_json") or "[]"))
+                actions_sum = str(c15.get("actions_summary") or "")
+                topics = json.loads(str(c15.get("topics_json") or "[]"))
+            else:
+                parties = _resolve_parties_for_slot(s_ev, aliases, [], s_start, s_end)
+                act_lines = [
+                    f"[{fmt_clock(int(e['start_ms']), with_seconds=True)}] {str(e.get('summary_text') or e.get('kind') or '').strip()}"
+                    for e in s_ev if str(e.get("summary_text") or e.get("kind") or "").strip()
+                ]
+                actions_sum, topics = _deterministic_slot_summary(act_lines, s_tr, cam_lang)
+
+            item_15 = {
+                "quarter_index": q_idx,
+                "hour_index": h_idx,
+                "start_ms": s_start,
+                "end_ms": s_end,
+                "slot_label": label,
+                "parties": parties,
+                "actions_summary": actions_sum,
+                "topics": topics,
+                "transcript_count": len(s_tr),
+                "event_count": len(s_ev),
+                "cached_ai": c15 is not None,
+            }
+            slots_15m_out.append(item_15)
+            slots_15m_by_hour.setdefault(h_idx, []).append(item_15)
+
+        # Build Level 1 (Default): 1-Hour Summary Slots (rolled up from 15-minute summaries!)
+        hourly_out: list[dict[str, Any]] = []
+        for h_idx, (h_start, h_end) in enumerate(build_aligned_slots(day_start_ms, day_end_ms, 60)):
+            sub_15 = slots_15m_by_hour.get(h_idx, [])
+            c1h = cached_1h.get(h_start)
+            if c1h is None and not sub_15:
+                continue
+            label = f"{fmt_clock(h_start)} – {fmt_clock(h_end + 1)}"
+            tr_cnt = sum(int(s["transcript_count"]) for s in sub_15)
+            ev_cnt = sum(int(s["event_count"]) for s in sub_15)
+            if c1h is not None:
+                parties = json.loads(str(c1h.get("parties_json") or "[]"))
+                actions_sum = str(c1h.get("actions_summary") or "")
+                topics = json.loads(str(c1h.get("topics_json") or "[]"))
+                active_q = int(c1h.get("active_15m_slots") or len(sub_15))
+            else:
+                parties = []
+                for s in sub_15:
+                    for p in s["parties"]:
+                        if p not in parties:
+                            parties.append(p)
+                actions_sum = " | ".join(f"[{s['slot_label']}] {s['actions_summary']}" for s in sub_15 if s.get("actions_summary"))
+                topics = [f"[{s['slot_label']}] {t}" for s in sub_15 for t in s["topics"]]
+                active_q = len(sub_15)
+
+            hourly_out.append({
+                "hour_index": h_idx,
+                "start_ms": h_start,
+                "end_ms": h_end,
+                "slot_label": label,
+                "parties": parties,
+                "actions_summary": actions_sum,
+                "topics": topics,
+                "active_15m_slots": active_q,
+                "active_quarters": [int(s["quarter_index"]) for s in sub_15],
+                "transcript_count": tr_cnt,
+                "event_count": ev_cnt,
+                "cached_ai": c1h is not None,
+            })
+
+        # Build Level 3 (Max Zoom): Chronological Raw Verbatim Script & Action Markers
+        raw_script: list[dict[str, Any]] = []
+        for t in transcripts:
+            ts = int(t["start_ms"])
+            q_i = _quarter_idx(ts)
+            raw_script.append({
+                "entry_type": "speech",
+                "start_ms": ts,
+                "end_ms": int(t["end_ms"]),
+                "clock": fmt_clock(ts, with_seconds=True),
+                "hour_index": q_i // 4,
+                "quarter_index": q_i,
+                "language": str(t.get("language") or ""),
+                "speaker": str(t.get("speaker_label") or ""),
+                "source": str(t.get("source") or ""),
+                "text": str(t["text"]),
+            })
+        for e in events:
+            ts = int(e["start_ms"])
+            q_i = _quarter_idx(ts)
+            try:
+                pnames = json.loads(str(e.get("party_names_json") or "[]"))
+            except ValueError:
+                pnames = []
+            raw_script.append({
+                "entry_type": "action",
+                "start_ms": ts,
+                "end_ms": int(e["end_ms"]),
+                "clock": fmt_clock(ts, with_seconds=True),
+                "hour_index": q_i // 4,
+                "quarter_index": q_i,
+                "kind": str(e.get("kind") or "action"),
+                "parties": pnames,
+                "text": str(e.get("summary_text") or e.get("kind") or ""),
+            })
+        raw_script.sort(key=lambda x: (int(x["start_ms"]), 0 if x["entry_type"] == "action" else 1))
+
+        cameras_out.append({
+            "camera_id": cid,
+            "room_name": rname,
+            "day_speech_count": len(transcripts),
+            "day_action_count": len(events),
+            "hourly": hourly_out,
+            "slots_15m": slots_15m_out,
+            "raw_script": raw_script,
+        })
+
+    # Sort cameras so rooms with speech transcripts on this date appear right at the top, followed by action-active rooms
+    cameras_out.sort(
+        key=lambda x: (-int(x["day_speech_count"]), -int(x["day_action_count"]), str(x["room_name"]), str(x["camera_id"]))
+    )
+
+    return {
+        "date": target_date,
+        "day_start_ms": day_start_ms,
+        "day_end_ms": day_end_ms,
+        "summary_lang": lang,
+        "available_dates": list_available_dates(store),
+        "cameras": cameras_out,
+    }

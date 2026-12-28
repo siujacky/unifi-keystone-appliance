@@ -1530,8 +1530,8 @@ class ConfigTuiController:
                 MenuField("clip_quantization", "Find Anything CLIP ViT-L/14 Precision", "choice", choices=("fp16", "fp32"), help_text="fp16 saves ~900 MiB VRAM with identical accuracy"),
                 MenuField("retroactive_processing", "Retroactive Historical Event Backfill", "bool", help_text="Indexes pre-adoption NVR thumbnails in batches of 50"),
                 MenuField("search_language", "Find Anything Query Language", "choice", choices=SEARCH_LANGUAGES),
-                MenuField("interview_portal_enabled", "Interview Room Report Portal (:8090)", "bool", help_text="Consented room recording, 15m/1h daily reports & participant copy"),
-                MenuField("interview_summary_lang", "Interview Report Summary Language", "choice", choices=("bilingual", "en", "zh-HK"), help_text="bilingual = English + Traditional Chinese; en; zh-HK"),
+                MenuField("interview_portal_enabled", "Interview Room Report Portal (:8090)", "bool", help_text="Per-camera timeline (Hourly -> 15m -> Raw Script) & reports"),
+                MenuField("interview_summary_lang", "Interview Report Summary Language", "choice", choices=("en", "bilingual", "zh-HK"), help_text="en = English 15m/1h summaries (raw speech auto-detects 100+ langs)"),
             ]
         if tkey == "models":
             return [
