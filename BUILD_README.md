@@ -49,11 +49,16 @@ All customizations sit cleanly alongside upstream [`seeARMS/keystone`](https://g
 sudo install -m 0755 /opt/keystone/scripts/gpu-autoconfig.py /usr/local/bin/keystone-gpu-autoconfig
 sudo install -m 0755 /opt/keystone/scripts/vram-warmup.py /usr/local/bin/keystone-vram-warmup
 sudo install -m 0755 /opt/keystone/scripts/keystone-console.py /usr/local/bin/keystone-console
+sudo install -d -m 0755 /usr/local/lib/keystone-appliance
+sudo install -m 0644 /opt/keystone/scripts/interview_report_lib.py /usr/local/lib/keystone-appliance/interview_report_lib.py
+sudo install -m 0755 /opt/keystone/scripts/keystone-interview-portal.py /usr/local/bin/keystone-interview-portal
+sudo install -m 0755 /opt/keystone/scripts/keystone-interview-ctl.py /usr/local/bin/keystone-interview-ctl
+sudo install -m 0644 /opt/keystone/scripts/keystone-interview.service /etc/systemd/system/keystone-interview.service
 sudo /opt/keystone/scripts/install-powerbtn.sh
 
-# 2. Start Keystone stack & pre-pull full Whisper Large-v3 (1.55B) + Qwen3.5 VLM weights
+# 2. Start Keystone stack, Interview Room Portal (:8090) & pre-pull full Whisper Large-v3 (1.55B) + Qwen3.5 VLM weights
 sudo systemctl daemon-reload
-sudo systemctl enable --now keystone.service keystone-console.service
+sudo systemctl enable --now keystone.service keystone-console.service keystone-interview.service
 
 curl -fsS -X POST "http://127.0.0.1:8000/v1/models/Systran%2Ffaster-whisper-large-v3"
 sudo docker exec keystone-ollama ollama pull qwen3.5:9b

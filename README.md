@@ -42,6 +42,11 @@ Turnkey **NVIDIA CUDA + Open-Source `nvdriver` Bare-Metal Appliance Stack** for 
 5. **Abuse-Ready / Power-Pull-Proof Dedicated Box Blueprint**
    * Complete architecture and build scripts in **[`keystone-appliance-plan.md`](./keystone-appliance-plan.md)** and interactive offline sizing calculator **[`keystone-appliance-plan.html`](./keystone-appliance-plan.html)**: A/B immutable `EROFS` OS & model partitions, `ECC tmpfs` RAM overlays/logs (`0` `fsck` on boot), isolated `OpenZFS` (`recordsize=8K`) PostgreSQL storage on PLP NVMe, and a `<1.5s` 5-second supercapacitor / `LiFePO4` UPS flush daemon.
 
+6. **Consented Interview Room Recording, Daily `15-Min` / `1-Hour` Management Reports & Participant Copy Portal (`:8090`)**
+   * **Opt-In Per Camera (`0%` Video Transcode CPU):** Losslessly buffers 5-minute `.mp4` video+audio segments directly from Keystone's in-memory `FlvStreamRelay` (`0` duplicate RTSP camera streams) and runs continuous 60-second RMS-gated **`faster-whisper-large-v3`** Speech-to-Text (`en` / `yue` / `zh` / 100 languages) + untruncated Protect STT & visual action capture into `state/interview/interview_room.sqlite3`.
+   * **Daily Management Reports (`15-Minute` & `1-Hour` Breakdowns):** Automatically synthesizes who visited each room, observed physical actions, topics discussed, and full verbatim timestamped transcripts via local **`Ollama qwen3.5:9b`** in **Bilingual (`English + 繁體中文`)**, **English**, or **Traditional Chinese (`繁體中文`)**.
+   * **Ad-Hoc Time-Range Reports & Participant Copy (`http://<server-ip>:8090` + `keystone-interview-ctl`):** PIN/password-protected LAN Web Portal and CLI to generate custom time-range reports and export a complete **Participant Copy Package** (`Interview-Record.html` printable A4/Letter PDF + synced `Subtitles.srt` + `Transcript.txt` + lossless `Interview-Recording.mp4` with soft closed captions).
+
 ---
 
 ## System Architecture

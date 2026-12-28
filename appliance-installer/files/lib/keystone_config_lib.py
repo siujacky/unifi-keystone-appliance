@@ -644,6 +644,8 @@ class ApplianceMeta:
     static_ip_cidr: str = ""
     static_gateway: str = ""
     static_dns: str = "1.1.1.1, 8.8.8.8"
+    interview_portal_enabled: bool = True
+    interview_summary_lang: str = "bilingual"
 
 
 def load_appliance_meta(paths: AppliancePaths) -> ApplianceMeta:
@@ -730,6 +732,8 @@ class ApplianceSettings:
     static_ip_cidr: str = ""
     static_gateway: str = ""
     static_dns: str = "1.1.1.1, 8.8.8.8"
+    interview_portal_enabled: bool = True
+    interview_summary_lang: str = "bilingual"
     ssh_enabled: bool = True
     web_lan_enabled: bool = False
 
@@ -778,6 +782,8 @@ class ApplianceSettings:
     clip_quantization: str = "fp16"  # fp16 | fp32
     retroactive_processing: bool = True
     search_language: str = "en"
+    interview_portal_enabled: bool = True
+    interview_summary_lang: str = "bilingual"
 
     # 8. Security & Power Button
     setup_completed: bool = False
@@ -932,6 +938,12 @@ def load_all_settings(paths: AppliancePaths) -> ApplianceSettings:
         clip_quantization=str(yml.get("embeddings", "quantization", "fp16")),
         retroactive_processing=_yaml_truthy(yml.get("embeddings", "retroactive_processing", True)),
         search_language=str(yml.get("search", "language", "en")),
+        interview_portal_enabled=bool(meta.interview_portal_enabled),
+        interview_summary_lang=(
+            str(meta.interview_summary_lang)
+            if str(meta.interview_summary_lang) in ("bilingual", "en", "zh-HK")
+            else "bilingual"
+        ),
         setup_completed=meta.setup_completed,
         pin_enabled=meta.pin_enabled,
         # A value saved under the old 0.3-3.5 range is shown as what keystone-powerbtn really uses (it clamps
@@ -1626,6 +1638,10 @@ def save_all_settings(paths: AppliancePaths, s: ApplianceSettings, *, check_netw
     meta.static_ip_cidr = s.static_ip_cidr.strip()
     meta.static_gateway = s.static_gateway.strip()
     meta.static_dns = s.static_dns.strip()
+    meta.interview_portal_enabled = bool(s.interview_portal_enabled)
+    meta.interview_summary_lang = (
+        s.interview_summary_lang if s.interview_summary_lang in ("bilingual", "en", "zh-HK") else "bilingual"
+    )
     save_appliance_meta(paths, meta)
 
     # Last, so a failure here can never leave .env, config.yaml and appliance.json half-saved.

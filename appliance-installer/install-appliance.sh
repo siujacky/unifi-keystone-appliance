@@ -834,12 +834,12 @@ fi
 # ------------------------------------------------------------------------------
 say "Phase 4/6: Deploying Keystone CUDA Appliance Stack into ${INSTALL_DIR}"
 
-run_cmd install -d -m 0755 "${INSTALL_DIR}" "${INSTALL_DIR}/gpu_all" "${INSTALL_DIR}/sounds" "${INSTALL_DIR}/ollama"
+run_cmd install -d -m 0755 "${INSTALL_DIR}" "${INSTALL_DIR}/gpu_all" "${INSTALL_DIR}/scripts" "${INSTALL_DIR}/sounds" "${INSTALL_DIR}/ollama"
 # Created once and never re-moded: PostgreSQL does not start on a data directory that is not 0700 or 0750
 [ -d "${INSTALL_DIR}/pgdata" ] || run_cmd install -d -m 0755 "${INSTALL_DIR}/pgdata"
 # The Whisper (speaches) container runs as uid 1000 without capabilities and downloads into this bind mount
 run_cmd install -d -m 0755 -o 1000 -g 1000 "${INSTALL_DIR}/whisper-cache"
-run_cmd install -d -m 0700 -o 10001 -g 10001 "${INSTALL_DIR}/state" "${INSTALL_DIR}/state/models" "${INSTALL_DIR}/state/aiport" "${INSTALL_DIR}/state-aiport-2"
+run_cmd install -d -m 0700 -o 10001 -g 10001 "${INSTALL_DIR}/state" "${INSTALL_DIR}/state/models" "${INSTALL_DIR}/state/aiport" "${INSTALL_DIR}/state/interview" "${INSTALL_DIR}/state-aiport-2"
 run_cmd install -d -m 0700 "${APPLIANCE_ETC}"
 run_cmd install -d -m 0755 /usr/local/lib/keystone-appliance /usr/local/bin
 
@@ -870,12 +870,16 @@ fi
 # Install appliance libraries and executables
 run_cmd install -m 0644 -o root -g root "${FILES_DIR}/lib/keystone_config_lib.py" /usr/local/lib/keystone-appliance/keystone_config_lib.py
 run_cmd install -m 0644 -o root -g root "${FILES_DIR}/lib/keystone_network_lib.py" /usr/local/lib/keystone-appliance/keystone_network_lib.py
+run_cmd install -m 0644 -o root -g root "${FILES_DIR}/lib/interview_report_lib.py" /usr/local/lib/keystone-appliance/interview_report_lib.py
+run_cmd install -m 0644 -o root -g root "${FILES_DIR}/lib/interview_report_lib.py" "${INSTALL_DIR}/scripts/interview_report_lib.py"
 run_cmd install -m 0755 -o root -g root "${FILES_DIR}/bin/gpu-autoconfig.py"       /usr/local/bin/keystone-gpu-autoconfig
 run_cmd install -m 0755 -o root -g root "${FILES_DIR}/bin/vram-warmup.py"          /usr/local/bin/keystone-vram-warmup
 run_cmd install -m 0755 -o root -g root "${FILES_DIR}/bin/prefetch-models.py"      /usr/local/bin/keystone-prefetch-models
 run_cmd install -m 0755 -o root -g root "${FILES_DIR}/bin/keystone-config-ctl.py"  /usr/local/bin/keystone-config-ctl
 run_cmd install -m 0755 -o root -g root "${FILES_DIR}/bin/keystone-tty1-console.py" /usr/local/bin/keystone-tty1-console
 run_cmd install -m 0755 -o root -g root "${FILES_DIR}/bin/keystone-powerbtn.py"    /usr/local/bin/keystone-powerbtn
+run_cmd install -m 0755 -o root -g root "${FILES_DIR}/bin/keystone-interview-portal.py" /usr/local/bin/keystone-interview-portal
+run_cmd install -m 0755 -o root -g root "${FILES_DIR}/bin/keystone-interview-ctl.py"    /usr/local/bin/keystone-interview-ctl
 
 # The network managers tty1 may change settings through. Without the option the file is left as it is.
 if [ -n "$NETWORK_BACKENDS" ]; then
@@ -907,10 +911,15 @@ if [ "$DRY_RUN" != "1" ]; then
     /usr/bin/python3 /usr/local/bin/keystone-config-ctl pin --set "$INITIAL_PIN"
   fi
   /usr/bin/python3 /usr/local/bin/keystone-gpu-autoconfig --keystone-dir "$INSTALL_DIR" || true
+  sed "s#/opt/keystone#${INSTALL_DIR}#g" "${FILES_DIR}/systemd/keystone-interview.service" > /etc/systemd/system/keystone-interview.service
+  systemctl daemon-reload
+  systemctl enable keystone-interview.service 2>/dev/null || true
+  systemctl restart keystone-interview.service 2>/dev/null || warn "keystone-interview.service did not start (see: journalctl -u keystone-interview)"
 else
   printf '  [DRY-RUN] keystone-config-ctl %s\n' "${INIT_ARGS[*]}"
   [ -n "$INITIAL_PIN" ] && printf '  [DRY-RUN] Set initial tty1 Admin PIN\n'
   printf '  [DRY-RUN] keystone-gpu-autoconfig --keystone-dir %s\n' "$INSTALL_DIR"
+  printf '  [DRY-RUN] Install & enable keystone-interview.service (:8090 Interview Room Report Portal)\n'
 fi
 
 # ------------------------------------------------------------------------------

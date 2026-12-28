@@ -108,10 +108,27 @@ Plug any **4:3 (`80x25+`)** or **16:9 (`120x34+`..`320x90`)** monitor and USB ke
     2. **Network:** Hostname, NIC selector, DHCP vs Static IPv4 (CIDR, Gateway, DNS; see section 7), UFW auto-scope, SSH `:22` & LAN Web UI `:8088`
     3. **GPUs:** `nvidia_rs` driver telemetry, Auto vs Manual GPU UUID pinning (`Keystone`, `Whisper`, `Ollama`, `2nd AI Port`), NVDEC mode
     4. **Detectors:** Object detector (`dfine_x`/`yolox_x`), FPS, thresholds, crops, Package (`x_fp16`), Face (`scrfd_10g`), GFPGAN/RealESRGAN, LPR + Known Vehicles, Silero VAD & YAMNet
-    5. **STT & LLM:** Whisper (`large-v3` / `turbo` / `base`), language, precision; Vision-LLM (`ollama` / `openai-compatible` / `disabled`, `qwen3.5:9b`/`4b`), CLIP `fp16` & Retroactive backfill
+    5. **STT & LLM:** Whisper (`large-v3` / `turbo` / `base`), language, precision; Vision-LLM (`ollama` / `openai-compatible` / `disabled`, `qwen3.5:9b`/`4b`), CLIP `fp16` & Retroactive backfill, **Consented Interview Room Report Portal (`:8090`)** toggle & default summary language (`bilingual` / `en` / `zh-HK`)
     6. **Models:** On-disk readiness table + 1-key model download/repair & `ollama pull` inside `tty1`
     7. **USB/Reset:** 1-key Backup `11 KB` Protect Adoption Identity to USB, Restore from USB, or Factory-Reset Pairing
     8. **Security/Logs:** Set/Clear PBKDF2 `tty1` Admin PIN, Power-Button hold seconds & live audio test, scrollable Keystone & `nvidia_rs` kernel log viewers.
+
+---
+
+## 4b. Consented Interview Room Portal (`http://<appliance-ip>:8090`) & `keystone-interview-ctl`
+
+Every installed appliance also runs **`keystone-interview.service`** (`http://<appliance-ip>:8090`, protected by your `tty1` Admin PIN or a dedicated Portal PIN/password):
+
+* **Opt-In Per Camera (`/settings`):** Enable **Consented Interview Room Mode** on designated interview-room cameras to record continuous lossless 5-minute `.mp4` segments (`0` extra RTSP streams) and continuous 60-second `faster-whisper-large-v3` transcripts (`en` / `yue` / `zh` / 100 languages) with automatic ring-buffer retention (default `14` days + `15%` free-disk floor).
+* **Daily Management Reports (`/daily`):** View or print (`Save as PDF`) daily per-camera or all-rooms reports broken down by **15-minute** or **1-hour** slots (Parties Present, Observed Physical Actions, Topics Discussed via local `Ollama qwen3.5:9b`, and Full Verbatim Transcript).
+* **Ad-Hoc Time-Range & Participant Copy (`/adhoc`):** Select any camera + start/end timestamp to export a **Participant Copy** bundle (`Interview-Record.html` printable PDF + `Subtitles.srt` + `Transcript.txt` + lossless `Interview-Recording.mp4` video+audio clip).
+* **Headless CLI (`keystone-interview-ctl`):**
+  ```bash
+  sudo keystone-interview-ctl rooms
+  sudo keystone-interview-ctl enable-room <CAMERA_ID> --name "Interview Room 1" --lang bilingual
+  sudo keystone-interview-ctl daily --bucket both
+  sudo keystone-interview-ctl adhoc --camera <CAMERA_ID> --start "2026-12-27 14:00" --end "2026-12-27 15:00" --parties "Party A, Party B"
+  ```
 
 ---
 

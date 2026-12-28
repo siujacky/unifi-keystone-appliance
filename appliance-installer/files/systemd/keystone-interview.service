@@ -1,0 +1,17 @@
+[Unit]
+Description=Keystone Consented Interview Room Web Portal (:8090) & Daily 15m/1h Report Scheduler
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=PYTHONUNBUFFERED=1
+Environment=KEYSTONE_DIR=/opt/keystone
+Environment=KEYSTONE_APPLIANCE_STATE=/etc/keystone-appliance/appliance.json
+ExecStartPre=-/usr/bin/python3 /usr/local/bin/keystone-interview-ctl --keystone-dir /opt/keystone sync-firewall --port 8090
+ExecStart=/usr/bin/python3 /usr/local/bin/keystone-interview-portal --keystone-dir /opt/keystone --port 8090
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

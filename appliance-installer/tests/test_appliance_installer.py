@@ -87,12 +87,15 @@ class ApplianceInstallerTestSuite(unittest.TestCase):
         py_files = [
             LIB_DIR / "keystone_config_lib.py",
             LIB_DIR / "keystone_network_lib.py",
+            LIB_DIR / "interview_report_lib.py",
             BIN_DIR / "keystone-config-ctl.py",
             BIN_DIR / "gpu-autoconfig.py",
             BIN_DIR / "prefetch-models.py",
             BIN_DIR / "vram-warmup.py",
             BIN_DIR / "keystone-tty1-console.py",
             BIN_DIR / "keystone-powerbtn.py",
+            BIN_DIR / "keystone-interview-portal.py",
+            BIN_DIR / "keystone-interview-ctl.py",
             FILES_ROOT / "gpu_all/sitecustomize.py",
         ]
         self.assertEqual(
