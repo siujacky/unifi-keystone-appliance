@@ -197,6 +197,7 @@ if [ "${FREE_GB:-0}" -lt 30 ] && [ "$DRY_RUN" != "1" ] && [ "$SKIP_MODEL_PREFETC
 fi
 
 NV_PCI_COUNT=0
+NV_VGA_COUNT=0
 for dev in /sys/bus/pci/devices/*; do
   [ -r "$dev/vendor" ] || continue
   if [ "$(cat "$dev/vendor" 2>/dev/null)" = "0x10de" ] && [ -r "$dev/class" ]; then
@@ -204,6 +205,7 @@ for dev in /sys/bus/pci/devices/*; do
     case "$cls" in
       0x0300*|0x0302*)
         NV_PCI_COUNT=$((NV_PCI_COUNT + 1))
+        case "$cls" in 0x0300*) NV_VGA_COUNT=$((NV_VGA_COUNT + 1)) ;; esac
         bdf="$(basename "$dev")"
         spd="$(cat "$dev/current_link_speed" 2>/dev/null || echo '?')"
         wid="$(cat "$dev/current_link_width" 2>/dev/null || echo '?')"
@@ -212,6 +214,8 @@ for dev in /sys/bus/pci/devices/*; do
     esac
   fi
 done
+NV_LOAD_KMS=0
+[ "$NV_VGA_COUNT" -gt 0 ] && NV_LOAD_KMS=1
 if [ "$NV_PCI_COUNT" -eq 0 ]; then
   warn "No NVIDIA GPU (vendor 0x10de) detected on PCIe right now; proceeding with software staging."
 fi
@@ -273,16 +277,32 @@ check_secure_boot_mok() {
 # Phase 2: OS Toolchain, Docker CE, NVIDIA Userspace & Headless Boot Setup
 # ------------------------------------------------------------------------------
 write_pre_blacklist_for_nvdriver() {
-  # Prevent stock proprietary/open nvidia.ko or nouveau from grabbing GPUs while installing nvidia-utils
+  # Prevent stock proprietary/open nvidia.ko or nouveau from grabbing GPUs while installing nvidia-utils,
+  # and order/gate nvidia-persistenced.service on /dev/nvidiactl so package postinst does not fail before Phase 3.
   if [ "$DRY_RUN" = "1" ]; then
     printf '  [DRY-RUN] Write /etc/modprobe.d/nvdriver.conf blacklisting nouveau & stock nvidia.ko\n'
     return 0
   fi
   install -d -m 0755 /etc/modprobe.d
+  cat > /etc/modprobe.d/keystone-blacklist-nouveau.conf <<'EOF'
+# Managed by Keystone AI Appliance — keep nouveau out of early boot & initramfs
+blacklist nouveau
+blacklist lbm-nouveau
+options nouveau modeset=0
+alias nouveau off
+alias lbm-nouveau off
+install nouveau /bin/false
+EOF
+  cat > /etc/modprobe.d/zz-nvdriver-fbdev.conf <<'EOF'
+# Enable DRM fbdev console emulation & simpledrm/efifb handoff for native monitor tty1/tty8 resolution
+options nvidia_rs_drm modeset=1 fbdev=1
+EOF
   if [ ! -f /etc/modprobe.d/nvdriver.conf ]; then
     cat > /etc/modprobe.d/nvdriver.conf <<EOF
 # Pre-seeded by Keystone Appliance Installer for nvdriver (nvidia_rs)
 blacklist nouveau
+options nouveau modeset=0
+install nouveau /bin/false
 blacklist nvidia
 blacklist nvidia_drm
 blacklist nvidia_modeset
@@ -293,8 +313,14 @@ install nvidia_modeset /bin/false
 install nvidia_uvm /bin/false
 alias char-major-195-* nvidia_rs
 options nvidia_rs uvm_sysfs_compat=1 runtime_engines=1 pci_target=* ga10x_gsp_rm=${GSP_PROFILE}
-options nvidia_rs_drm modeset=1
+options nvidia_rs_drm modeset=1 fbdev=1
 EOF
+  fi
+  if [ -f "${FILES_DIR}/systemd/nvidia-persistenced-nvdriver.conf" ]; then
+    install -d -m 0755 /etc/systemd/system/nvidia-persistenced.service.d
+    install -m 0644 -o root -g root "${FILES_DIR}/systemd/nvidia-persistenced-nvdriver.conf" \
+      /etc/systemd/system/nvidia-persistenced.service.d/10-nvdriver.conf
+    systemctl daemon-reload 2>/dev/null || true
   fi
 }
 
@@ -538,13 +564,167 @@ say "Phase 3/6: Building & Activating Open-Source Rust GPU Driver (nvdriver / nv
 
 install_nvdriver_helpers() {
   run_cmd install -d -m 0755 /usr/local/sbin
-  for helper in nvdriver-bind-dev-nodes nvdriver-cdi-patch; do
+  for helper in nvdriver-bind-dev-nodes nvdriver-cdi-patch nvdriver-extract-gsp-boot-ucode; do
     if [ -f "${FILES_DIR}/sbin/${helper}" ]; then
       run_cmd install -m 0755 -o root -g root "${FILES_DIR}/sbin/${helper}" "/usr/local/sbin/${helper}"
     fi
   done
   run_cmd install -m 0644 -o root -g root "${FILES_DIR}/systemd/nvdriver-devnodes.service" /etc/systemd/system/nvdriver-devnodes.service
   run_cmd install -m 0644 -o root -g root "${FILES_DIR}/systemd/nvidia-cdi-refresh.service" /etc/systemd/system/nvidia-cdi-refresh.service
+  if [ -f "${FILES_DIR}/systemd/nvidia-persistenced-nvdriver.conf" ]; then
+    run_cmd install -d -m 0755 /etc/systemd/system/nvidia-persistenced.service.d
+    run_cmd install -m 0644 -o root -g root "${FILES_DIR}/systemd/nvidia-persistenced-nvdriver.conf" \
+      /etc/systemd/system/nvidia-persistenced.service.d/10-nvdriver.conf
+  fi
+}
+
+# Stage NVIDIA 580.178.04 GSP boot microcode (ga102, ad102, gb202, gb20b) into /lib/firmware/nvidia
+# from NVIDIA's signed 580.178.04 open-kernel RM object (without installing stock nvidia-open DKMS).
+stage_nvdriver_gsp_boot_firmware() {
+  if [ "$DRY_RUN" = "1" ]; then
+    printf '  [DRY-RUN] Stage NVIDIA 580.178.04 GSP boot ucode (ga102, ad102, gb202, gb20b) into /lib/firmware/nvidia\n'
+    return 0
+  fi
+  if [ "$DISTRO_FAMILY" = "debian" ] && command -v dpkg >/dev/null 2>&1 && ! dpkg -s firmware-nvidia-graphics >/dev/null 2>&1; then
+    if command -v apt-cache >/dev/null 2>&1 && apt-cache show firmware-nvidia-graphics >/dev/null 2>&1; then
+      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends firmware-nvidia-graphics \
+        || warn "Could not install firmware-nvidia-graphics from Debian non-free-firmware"
+    fi
+  fi
+  if compgen -G "/lib/firmware/nvidia/ga102/gsp/bootloader-580.bin*" >/dev/null \
+    && compgen -G "/lib/firmware/nvidia/ad102/gsp/bootloader-580.bin*" >/dev/null \
+    && compgen -G "/lib/firmware/nvidia/ad102/gsp/booter_load-580.bin*" >/dev/null \
+    && compgen -G "/lib/firmware/nvidia/ad102/gsp/booter_unload-580.bin*" >/dev/null \
+    && compgen -G "/lib/firmware/nvidia/ad102/gsp/scrubber-580.bin*" >/dev/null \
+    && compgen -G "/lib/firmware/nvidia/gb202/gsp/bootloader-580.bin*" >/dev/null \
+    && compgen -G "/lib/firmware/nvidia/gb202/gsp/fmc-580.bin*" >/dev/null \
+    && compgen -G "/lib/firmware/nvidia/gb20b/gsp/fmc-580.bin*" >/dev/null; then
+    ok "NVIDIA 580 GSP boot ucode (ga102/ad102/gb202/gb20b) already present in /lib/firmware/nvidia"
+    return 0
+  fi
+  local extractor="${FILES_DIR}/sbin/nvdriver-extract-gsp-boot-ucode"
+  [ -f "$extractor" ] || { warn "Missing ${extractor}; relying on nvdriver ./install.sh firmware staging"; return 0; }
+
+  local nv_ver="580.178.04" open_deb_arch="amd64" expected_sha=""
+  case "$ARCH_UNAME" in
+    x86_64)  open_deb_arch="amd64"; expected_sha="43d59d125312df2cfed9231deb1b77a4dd17fa142470a1f9e46e08eff9a046e5" ;;
+    aarch64) open_deb_arch="arm64"; expected_sha="991f92cb220eeb9d9015db17796e89fc0b9ec02b007ad336d07e1a19c9204969" ;;
+    *)       return 0 ;;
+  esac
+
+  local fw_tmp rm_obj="" cand actual_sha=""
+  fw_tmp="$(mktemp -d)"
+  chmod 0700 "$fw_tmp"
+  for cand in \
+    "${SCRIPT_DIR}/vendor/nv-open-${nv_ver}-kernel.o_binary" \
+    "/usr/src/nvidia-${nv_ver}/kernel-open/nvidia/nv-kernel.o_binary" \
+    "/usr/src/nvidia-${nv_ver}/nvidia/nv-kernel.o_binary"; do
+    if [ -r "$cand" ] && python3 -I "$extractor" --rm-object "$cand" --chip all --out-dir "${fw_tmp}/verify" >/dev/null 2>&1; then
+      rm_obj="$cand"
+      break
+    fi
+  done
+
+  if [ -z "$rm_obj" ]; then
+    say "Fetching NVIDIA ${nv_ver} open-kernel GSP boot ucode archive (~7.9 MB)..."
+    local deb_url="https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/${CUDA_REPO_ARCH}/nvidia-kernel-source-580-open_${nv_ver}-1ubuntu1_${open_deb_arch}.deb"
+    if curl -fsSL --retry 3 "$deb_url" -o "${fw_tmp}/open-src.deb" 2>/dev/null; then
+      mkdir -p "${fw_tmp}/deb"
+      if ( cd "${fw_tmp}/deb" && ar x "${fw_tmp}/open-src.deb" && tar -xf data.tar.* ); then
+        cand="${fw_tmp}/deb/usr/src/nvidia-${nv_ver}/nvidia/nv-kernel.o_binary"
+        if [ -r "$cand" ]; then
+          actual_sha="$(sha256sum "$cand" | awk '{print $1}')"
+          if [ "$actual_sha" = "$expected_sha" ]; then
+            rm_obj="$cand"
+          else
+            warn "SHA-256 mismatch on ${deb_url} nv-kernel.o_binary (got ${actual_sha}, expected ${expected_sha})"
+          fi
+        fi
+      fi
+    fi
+  fi
+
+  if [ -z "$rm_obj" ]; then
+    local run_url="https://us.download.nvidia.com/XFree86/Linux-${ARCH_UNAME}/${nv_ver}/NVIDIA-Linux-${ARCH_UNAME}-${nv_ver}.run"
+    say "Falling back to official NVIDIA ${nv_ver} archive for open-kernel GSP boot ucode..."
+    if curl -fsSL --retry 3 "$run_url" -o "${fw_tmp}/nv.run" 2>/dev/null; then
+      local skip
+      skip="$(head -n 40 "${fw_tmp}/nv.run" | sed -n 's/^skip=\([0-9][0-9]*\)$/\1/p' | head -n 1)"
+      if [ -n "$skip" ] && tail -n +"$skip" "${fw_tmp}/nv.run" | zstd -dc | tar -x -C "$fw_tmp" --no-same-owner "kernel-open/nvidia/nv-kernel.o_binary" 2>/dev/null; then
+        cand="${fw_tmp}/kernel-open/nvidia/nv-kernel.o_binary"
+        if [ -r "$cand" ]; then
+          actual_sha="$(sha256sum "$cand" | awk '{print $1}')"
+          [ "$actual_sha" = "$expected_sha" ] && rm_obj="$cand"
+        fi
+      fi
+    fi
+  fi
+
+  if [ -n "$rm_obj" ]; then
+    install -d -m 0755 /lib/firmware/nvidia
+    if python3 -I "$extractor" --rm-object "$rm_obj" --chip all --out-dir /lib/firmware/nvidia >/dev/null; then
+      ok "Staged SHA-256-verified NVIDIA ${nv_ver} GSP boot ucode (ga102, ad102, gb202, gb20b)"
+    else
+      warn "Could not extract NVIDIA ${nv_ver} GSP boot ucode into /lib/firmware/nvidia"
+    fi
+  else
+    warn "Could not fetch NVIDIA ${nv_ver} open-kernel RM object for GSP boot ucode extraction"
+  fi
+  rm -rf "$fw_tmp"
+}
+
+try_unload_nouveau_for_nvdriver() {
+  [ "$DRY_RUN" != "1" ] || return 0
+  if grep -q '^nouveau ' /proc/modules 2>/dev/null; then
+    if modprobe -r nouveau 2>/dev/null && ! grep -q '^nouveau ' /proc/modules 2>/dev/null; then
+      ok "Unloaded conflicting nouveau module before activating nvidia_rs"
+    else
+      warn "nouveau currently holds the boot framebuffer (fb0); blacklisting nouveau in GRUB & initramfs for next boot"
+    fi
+  fi
+}
+
+configure_boot_nouveau_blacklist_and_initramfs() {
+  if [ "$DRY_RUN" = "1" ]; then
+    printf '  [DRY-RUN] Blacklist nouveau in /etc/default/grub (if present) and rebuild initramfs for nvdriver\n'
+    return 0
+  fi
+  install -d -m 0755 /etc/modprobe.d
+  if [ ! -f /etc/modprobe.d/keystone-blacklist-nouveau.conf ]; then
+    cat > /etc/modprobe.d/keystone-blacklist-nouveau.conf <<'EOF'
+# Managed by Keystone AI Appliance — keep nouveau out of early boot & initramfs
+blacklist nouveau
+blacklist lbm-nouveau
+options nouveau modeset=0
+alias nouveau off
+alias lbm-nouveau off
+install nouveau /bin/false
+EOF
+  fi
+  if [ ! -f /etc/modprobe.d/zz-nvdriver-fbdev.conf ]; then
+    cat > /etc/modprobe.d/zz-nvdriver-fbdev.conf <<'EOF'
+# Enable DRM fbdev console emulation & simpledrm/efifb handoff for native monitor tty1/tty8 resolution
+options nvidia_rs_drm modeset=1 fbdev=1
+EOF
+  fi
+  if [ -f /etc/default/grub ] && ! grep -q 'modprobe\.blacklist=nouveau' /etc/default/grub; then
+    sed -i 's/^\(GRUB_CMDLINE_LINUX_DEFAULT="[^"]*\)"/\1 nouveau.modeset=0 modprobe.blacklist=nouveau"/' /etc/default/grub
+    if command -v update-grub >/dev/null 2>&1; then
+      update-grub >/dev/null 2>&1 || warn "update-grub failed; run 'sudo update-grub' manually before rebooting"
+    elif command -v grub-mkconfig >/dev/null 2>&1 && [ -d /boot/grub ]; then
+      grub-mkconfig -o /boot/grub/grub.cfg >/dev/null 2>&1 || true
+    fi
+  fi
+  if command -v update-initramfs >/dev/null 2>&1; then
+    say "Rebuilding initramfs so nouveau blacklist & nvidia_rs autoload apply in early boot..."
+    update-initramfs -u || warn "update-initramfs -u reported an error"
+  elif command -v mkinitcpio >/dev/null 2>&1; then
+    say "Rebuilding Arch initramfs (mkinitcpio -P) for nvdriver..."
+    mkinitcpio -P || warn "mkinitcpio -P reported an error"
+  elif command -v dracut >/dev/null 2>&1; then
+    say "Rebuilding dracut initramfs for nvdriver..."
+    dracut --force --regenerate-all || warn "dracut --force reported an error"
+  fi
 }
 
 # Names of the running containers on the nvidia runtime, whatever they are called: they hold /dev/nvidia*
@@ -695,6 +875,8 @@ if [ "$SKIP_NVDRIVER" = "1" ]; then
   ok "Skipping nvdriver build; installing CDI & devnode systemd units"
   install_nvdriver_helpers
 else
+  stage_nvdriver_gsp_boot_firmware
+  try_unload_nouveau_for_nvdriver
   # Resolve bundled vendor archive/dir if --nvdriver-src was not explicitly given
   if [ -z "$NVDRIVER_SRC" ]; then
     if [ -f "${SCRIPT_DIR}/vendor/nvdriver.tar.zst" ]; then
@@ -773,7 +955,7 @@ else
     fi
     (
       cd "$NV_STAGE_DIR"
-      LOAD_DESKTOP_KMS=0 \
+      LOAD_DESKTOP_KMS="${NV_LOAD_KMS:-0}" \
       BUILD_BRIDGES=0 \
       AUTOLOAD=1 \
       CONFIGURE_MODPROBE=1 \
@@ -817,11 +999,19 @@ else
   install_nvdriver_helpers
 fi
 
+configure_boot_nouveau_blacklist_and_initramfs
+
 if [ "$DRY_RUN" != "1" ]; then
   systemctl daemon-reload
-  systemctl enable --now nvdriver-devnodes.service || true
-  systemctl enable --now nvidia-cdi-refresh.service || true
-  systemctl enable --now nvidia-persistenced.service || true
+  systemctl reset-failed nvidia-persistenced.service 2>/dev/null || true
+  if grep -q '^nouveau ' /proc/modules 2>/dev/null && [ ! -c /dev/nvidia-rs-rmapi-ctl ]; then
+    systemctl enable nvdriver-devnodes.service nvidia-cdi-refresh.service nvidia-persistenced.service || true
+    warn "nouveau is still bound to the GPU on this boot; nvdriver-devnodes, CDI refresh & nvidia-persistenced are enabled and will start cleanly on reboot"
+  else
+    systemctl enable --now nvdriver-devnodes.service || true
+    systemctl enable --now nvidia-cdi-refresh.service || true
+    systemctl enable --now nvidia-persistenced.service || true
+  fi
   if command -v nvidia-smi >/dev/null 2>&1; then
     nvidia-smi -L || warn "nvidia-smi did not list GPUs yet (a reboot may be required if switching from nouveau/stock driver)"
   fi

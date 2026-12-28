@@ -115,8 +115,21 @@ if ! "${INSTALLER_DIR}/install-appliance.sh" "${ARGS[@]}"; then
   echo "  It will retry automatically on next reboot, or run manually via SSH:"
   echo "    sudo ${INSTALLER_DIR}/install-appliance.sh ${ARGS[*]}"
   echo "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"
-  systemctl start getty@tty1.service || true
+  systemctl --no-block start getty@tty1.service || true
   exit 1
+fi
+
+# If an NVIDIA GPU is installed and nouveau was still holding fb0 on this boot (for example on an
+# image booted before initramfs carried the nouveau blacklist), reboot once automatically now that
+# GRUB + initramfs + nvdriver are installed so Stage 2 finishes GPU container/model warmup cleanly.
+if lspci -n -d 10de: 2>/dev/null | grep -qE ' 030[02]:' \
+  && grep -q '^nouveau ' /proc/modules 2>/dev/null \
+  && [ ! -f /etc/keystone-appliance/.nouveau-handoff-rebooted ]; then
+  date -u +"%Y-%m-%dT%H:%M:%SZ" > /etc/keystone-appliance/.nouveau-handoff-rebooted
+  sync
+  echo "==> Rebooting once to hand GPU over from nouveau to nvidia_rs and complete AI model warmup..."
+  systemctl --no-block reboot
+  exit 0
 fi
 
 # Optional: Restore a pre-supplied 11 KB Protect adoption identity archive from USB backups/

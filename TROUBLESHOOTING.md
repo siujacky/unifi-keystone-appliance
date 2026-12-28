@@ -136,3 +136,17 @@ sudo tar -C /opt/keystone -I zstd -cf ~/keystone-identity-backup.tar.zst \
 sudo tar -C /opt/keystone -I zstd -xf ~/keystone-identity-backup.tar.zst
 sudo chown -R 10001:10001 /opt/keystone/state
 ```
+
+---
+
+## 11. `Failed to start nvidia-persistenced.service` on a Fresh Debian / Ubuntu Install
+
+* **Symptom:** Boot console shows `[FAILED] Failed to start nvidia-persistenced.service` and `lspci -nnk -d 10de:` shows `Kernel driver in use: nouveau` (or `dmesg` reports missing `nvidia/{ad102,gb202}/gsp/*-580.bin`).
+* **Root Causes:**
+  1. Debian/Ubuntu's default `initrd.img` loads `nouveau` (`nouveaudrmfb`) in early boot before `/` is mounted unless `nouveau` is blacklisted in both GRUB (`nouveau.modeset=0 modprobe.blacklist=nouveau`) and the initramfs (`update-initramfs -u`).
+  2. RTX 40-series (`AD10x`) and RTX 50-series (`GB20x`) require `580.178.04` GSP boot microcode (`/lib/firmware/nvidia/{ad102,gb202}/gsp/*-580.bin`) alongside `firmware-nvidia-gsp`.
+* **Exact Fix:** Handled automatically by [`appliance-installer/install-appliance.sh`](./appliance-installer/install-appliance.sh) and [`appliance-installer/files/unattended/late-install.sh`](./appliance-installer/files/unattended/late-install.sh). On a pre-existing host where `nouveau` loaded before installing:
+  ```bash
+  sudo ./install-appliance.sh
+  sudo reboot
+  ```

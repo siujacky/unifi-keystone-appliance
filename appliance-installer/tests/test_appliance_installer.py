@@ -96,6 +96,7 @@ class ApplianceInstallerTestSuite(unittest.TestCase):
             BIN_DIR / "keystone-powerbtn.py",
             BIN_DIR / "keystone-interview-portal.py",
             BIN_DIR / "keystone-interview-ctl.py",
+            FILES_ROOT / "sbin/nvdriver-extract-gsp-boot-ucode",
             FILES_ROOT / "gpu_all/sitecustomize.py",
         ]
         self.assertEqual(
@@ -649,6 +650,33 @@ class ApplianceInstallerTestSuite(unittest.TestCase):
         )
         self.assertEqual(dry.returncode, 0, dry.stderr)
         self.assertIn("[DRY-RUN] Build zero-touch Debian 13 hybrid ISO", dry.stdout)
+
+    def test_16_nouveau_initramfs_gsp_boot_ucode_and_persistenced_guards(self) -> None:
+        preseed = (FILES_ROOT / "unattended/preseed.cfg").read_text(encoding="utf-8")
+        self.assertIn("firmware-nvidia-graphics", preseed)
+
+        late = (FILES_ROOT / "unattended/late-install.sh").read_text(encoding="utf-8")
+        self.assertIn("keystone-blacklist-nouveau.conf", late)
+        self.assertIn("zz-nvdriver-fbdev.conf", late)
+        self.assertIn("nouveau.modeset=0 modprobe.blacklist=nouveau", late)
+        self.assertIn("in-target update-grub", late)
+        self.assertIn("in-target update-initramfs -u -k all", late)
+
+        firstboot = (FILES_ROOT / "unattended/keystone-firstboot-install.sh").read_text(encoding="utf-8")
+        self.assertIn("systemctl --no-block start getty@tty1.service", firstboot)
+        self.assertNotIn("\n  systemctl start getty@tty1.service", firstboot)
+        self.assertIn(".nouveau-handoff-rebooted", firstboot)
+
+        dropin = (FILES_ROOT / "systemd/nvidia-persistenced-nvdriver.conf").read_text(encoding="utf-8")
+        self.assertIn("After=nvdriver-devnodes.service", dropin)
+        self.assertIn("Wants=nvdriver-devnodes.service", dropin)
+        self.assertIn("ConditionPathExists=/dev/nvidiactl", dropin)
+
+        inst = (INSTALLER_ROOT / "install-appliance.sh").read_text(encoding="utf-8")
+        self.assertIn("stage_nvdriver_gsp_boot_firmware", inst)
+        self.assertIn("configure_boot_nouveau_blacklist_and_initramfs", inst)
+        self.assertIn("43d59d125312df2cfed9231deb1b77a4dd17fa142470a1f9e46e08eff9a046e5", inst)
+        self.assertTrue((FILES_ROOT / "sbin/nvdriver-extract-gsp-boot-ucode").is_file())
 
 
 if __name__ == "__main__":

@@ -77,6 +77,32 @@ mkdir -p /target/etc/systemd/system/multi-user.target.wants
 ln -sf /etc/systemd/system/keystone-firstboot-install.service \
   /target/etc/systemd/system/multi-user.target.wants/keystone-firstboot-install.service
 
+# Blacklist nouveau in modprobe.d, GRUB kernel cmdline, and Debian 13 initramfs BEFORE the very
+# first reboot so nouveau never claims the NVIDIA GPU or fb0 ahead of nvidia_rs in Stage 2.
+mkdir -p /target/etc/modprobe.d
+cat > /target/etc/modprobe.d/keystone-blacklist-nouveau.conf <<'EOF'
+# Managed by Keystone AI Appliance — keep nouveau out of early boot & initramfs
+blacklist nouveau
+blacklist lbm-nouveau
+options nouveau modeset=0
+alias nouveau off
+alias lbm-nouveau off
+install nouveau /bin/false
+EOF
+
+cat > /target/etc/modprobe.d/zz-nvdriver-fbdev.conf <<'EOF'
+# Enable DRM fbdev console emulation & simpledrm/efifb handoff for native monitor tty1 resolution
+options nvidia_rs_drm modeset=1 fbdev=1
+EOF
+
+if [ -f /target/etc/default/grub ]; then
+  if ! grep -q 'modprobe\.blacklist=nouveau' /target/etc/default/grub; then
+    sed -i 's/^\(GRUB_CMDLINE_LINUX_DEFAULT="[^"]*\)"/\1 nouveau.modeset=0 modprobe.blacklist=nouveau"/' /target/etc/default/grub
+  fi
+  in-target update-grub || true
+fi
+in-target update-initramfs -u -k all || true
+
 # Anti-wipe-loop marker checked by the USB's GRUB menu so leaving the USB plugged in
 # across the reboot boots the newly installed internal disk instead of wiping again.
 date -u +"%Y-%m-%dT%H:%M:%SZ" > /target/etc/keystone-appliance/.os-installed
