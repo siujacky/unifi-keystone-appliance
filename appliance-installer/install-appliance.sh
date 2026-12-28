@@ -1062,6 +1062,8 @@ run_cmd install -m 0644 -o root -g root "${FILES_DIR}/lib/keystone_config_lib.py
 run_cmd install -m 0644 -o root -g root "${FILES_DIR}/lib/keystone_network_lib.py" /usr/local/lib/keystone-appliance/keystone_network_lib.py
 run_cmd install -m 0644 -o root -g root "${FILES_DIR}/lib/interview_report_lib.py" /usr/local/lib/keystone-appliance/interview_report_lib.py
 run_cmd install -m 0644 -o root -g root "${FILES_DIR}/lib/interview_report_lib.py" "${INSTALL_DIR}/scripts/interview_report_lib.py"
+run_cmd install -m 0644 -o root -g root "${FILES_DIR}/lib/web_console_lib.py"      /usr/local/lib/keystone-appliance/web_console_lib.py
+run_cmd install -m 0644 -o root -g root "${FILES_DIR}/lib/web_console_lib.py"      "${INSTALL_DIR}/scripts/web_console_lib.py"
 run_cmd install -m 0755 -o root -g root "${FILES_DIR}/bin/gpu-autoconfig.py"       /usr/local/bin/keystone-gpu-autoconfig
 run_cmd install -m 0755 -o root -g root "${FILES_DIR}/bin/vram-warmup.py"          /usr/local/bin/keystone-vram-warmup
 run_cmd install -m 0755 -o root -g root "${FILES_DIR}/bin/prefetch-models.py"      /usr/local/bin/keystone-prefetch-models

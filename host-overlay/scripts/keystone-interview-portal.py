@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import datetime as dt
 import html
@@ -22,6 +23,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import subprocess
 import sys
 import threading
 import time
@@ -37,6 +39,8 @@ for _cand in (
         sys.path.insert(0, str(_cand))
 
 import interview_report_lib as iv_lib  # noqa: E402
+import keystone_config_lib as cfg_lib  # noqa: E402
+import web_console_lib as wc_lib  # noqa: E402
 
 LOG = logging.getLogger("keystone.interview.portal")
 
@@ -110,6 +114,11 @@ class SessionManager:
             with self._lock:
                 self._sessions.pop(token, None)
 
+    def clear_all(self) -> None:
+        with self._lock:
+            self._sessions.clear()
+            self._failures.clear()
+
 
 def _portal_shell_html(
     *,
@@ -120,16 +129,21 @@ def _portal_shell_html(
     flash_msg: str = "",
     flash_err: str = "",
     authenticated: bool = True,
+    wide_wrap: bool = False,
 ) -> str:
     esc = html.escape
     nav_html = ""
+    csrf_meta = f'<meta name="csrf-token" content="{esc(csrf_token)}"/>' if (authenticated and csrf_token) else ""
     if authenticated:
         tabs = [
-            ("timeline", "/timeline", "Camera Timeline (Hourly → 15m → Raw)"),
+            ("monitor", "/monitor", "NOC Monitor"),
+            ("config", "/config", "Appliance Config"),
+            ("wizard", "/wizard", "Setup Wizard"),
+            ("timeline", "/timeline", "Camera Timeline"),
             ("daily", "/daily", "Daily Reports"),
-            ("adhoc", "/adhoc", "Ad-Hoc & Participant Copy"),
+            ("adhoc", "/adhoc", "Ad-Hoc Copy"),
             ("live", "/live", "Parties & Notes"),
-            ("settings", "/settings", "Cameras & Schedule"),
+            ("settings", "/settings", "Rooms & Schedule"),
         ]
         links = "".join(
             f'<a class="nav-link{" active" if key == active_nav else ""}" href="{href}">{esc(label)}</a>'
@@ -137,7 +151,7 @@ def _portal_shell_html(
         )
         nav_html = f"""
         <nav class="topbar">
-          <div class="brand">Keystone Interview &amp; Transcript Portal <span>Auto-Language STT · English 15m → 1h Reports</span></div>
+          <div class="brand">Keystone Appliance Console &amp; Report Portal <span>NOC Monitor · 8-Tab Config · English 15m → 1h Reports</span></div>
           <div class="nav-links">{links}</div>
           <form method="post" action="/logout" style="margin:0">
             <input type="hidden" name="csrf_token" value="{esc(csrf_token)}"/>
@@ -157,7 +171,8 @@ def _portal_shell_html(
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
-<title>{esc(title)} — Keystone Report Portal</title>
+{csrf_meta}
+<title>{esc(title)} — Keystone Appliance Portal</title>
 <style>
   :root {{
     --bg: #f1f5f9; --card: #ffffff; --ink: #0f172a; --muted: #475569;
@@ -282,14 +297,16 @@ def _portal_shell_html(
     display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
     background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 6px; padding: 6px 10px; margin-bottom: 10px; font-size: 12.5px;
   }}
+{wc_lib.CONSOLE_EXTRA_CSS}
 </style>
 </head>
 <body>
 {nav_html}
-<main class="wrap">
+<main class="wrap{" wide" if wide_wrap else ""}">
   {banners}
   {body_html}
 </main>
+{wc_lib.CONSOLE_GLOBAL_MODAL_AND_JS if authenticated else ""}
 </body>
 </html>
 """
@@ -301,12 +318,38 @@ class InterviewPortalApp:
         store: iv_lib.InterviewStore,
         *,
         llm_fn: Callable[..., str | None] | None = None,
+        app_paths: cfg_lib.AppliancePaths | None = None,
+        cmd_runner: Callable[[list[str], int], subprocess.CompletedProcess[str]] | None = None,
+        synchronous_jobs: bool = False,
     ) -> None:
         self.store = store
         self.sessions = SessionManager()
         self.llm_fn = llm_fn
+        self._store_lock = threading.RLock()
+        if app_paths is None:
+            app_paths = cfg_lib.AppliancePaths(
+                keystone_dir=store.paths.keystone_dir,
+                appliance_state_path=store.paths.appliance_state_path,
+            )
+        self.console = wc_lib.WebConsoleBackend(
+            app_paths,
+            cmd_runner=cmd_runner,
+            synchronous_jobs=synchronous_jobs,
+        )
         self._stop_event = threading.Event()
         self._scheduler_thread: threading.Thread | None = None
+
+    def default_landing_route(self) -> str:
+        with contextlib.suppress(Exception):
+            if not cfg_lib.load_appliance_meta(self.console.paths).setup_completed:
+                return "/wizard"
+        return "/monitor"
+
+    def reinit_store_after_factory_reset(self) -> None:
+        with self._store_lock:
+            self.store.paths.ensure_dirs()
+            self.store = iv_lib.InterviewStore(self.store.paths)
+            self.sessions.clear_all()
 
     def start_scheduler(self) -> None:
         if self._scheduler_thread is not None:
@@ -732,6 +775,51 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                 return None
             return csrf
 
+        def _require_api_auth(
+            self,
+            *,
+            check_csrf: bool = False,
+            payload: dict[str, Any] | None = None,
+        ) -> str | None:
+            if not portal.store.has_portal_secret():
+                self._send_json(401, {
+                    "ok": False,
+                    "error": "First-time PIN setup required",
+                    "login_url": "/setup-pin",
+                    "setup_pin_required": True,
+                })
+                return None
+            csrf = portal.sessions.validate(self._session_token())
+            if not csrf:
+                self._send_json(401, {"ok": False, "error": "Authentication required", "login_url": "/login"})
+                return None
+            if check_csrf:
+                hdr_tok = self.headers.get("X-CSRF-Token", "").strip()
+                body_tok = str((payload or {}).get("csrf_token") or "").strip()
+                cand = hdr_tok or body_tok
+                if not (cand and secrets.compare_digest(cand, csrf)):
+                    self._send_json(403, {"ok": False, "error": "Invalid CSRF token"})
+                    return None
+            return csrf
+
+        def _read_json(self) -> dict[str, Any]:
+            length = min(1_048_576, max(0, int(self.headers.get("Content-Length") or 0)))
+            raw = self.rfile.read(length).decode("utf-8", errors="replace") if length else "{}"
+            if not raw.strip():
+                return {}
+            obj = json.loads(raw)
+            if not isinstance(obj, dict):
+                raise ValueError("Expected JSON object")
+            return obj
+
+        def _read_raw_bytes(self, max_bytes: int) -> bytes:
+            length = max(0, int(self.headers.get("Content-Length") or 0))
+            if length > max_bytes:
+                # Drain up to max_bytes + 1 so caller raises size error cleanly without huge allocation
+                data = self.rfile.read(min(length, max_bytes + 1))
+                return data
+            return self.rfile.read(length) if length else b""
+
         def _send_bytes(
             self,
             status: int,
@@ -837,10 +925,15 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                 with contextlib.closing(portal.store._connect()) as conn:
                     s15 = int(conn.execute("SELECT COUNT(*) FROM summaries_15m").fetchone()[0])
                     s1h = int(conn.execute("SELECT COUNT(*) FROM summaries_1h").fetchone()[0])
+                setup_done = False
+                with contextlib.suppress(Exception):
+                    setup_done = bool(cfg_lib.load_appliance_meta(portal.console.paths).setup_completed)
                 self._send_json(200, {
                     "ok": True,
                     "service": "keystone-interview-portal",
                     "pinConfigured": portal.store.has_portal_secret(),
+                    "setupCompleted": setup_done,
+                    "busy": portal.console.jobs.active_job() is not None,
                     "summaries15m": s15,
                     "summaries1h": s1h,
                 })
@@ -853,7 +946,7 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                 body = """
                 <div class="card login-box">
                   <h2>First-Time Security Setup</h2>
-                  <p class="muted">Set a 4–64 character PIN or password to protect camera timelines, transcripts, and management reports on your LAN.</p>
+                  <p class="muted">Set a 4–64 character PIN or password to protect the Keystone NOC Monitor, Appliance Configuration Center, Camera Timelines, and Transcript Reports on your LAN.</p>
                   <form method="post" action="/setup-pin">
                     <div class="field" style="margin-bottom:12px">
                       <label>New Portal PIN / Password (4–64 chars)</label>
@@ -863,7 +956,7 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                       <label>Confirm PIN / Password</label>
                       <input type="password" name="pin_confirm" minlength="4" maxlength="64" required/>
                     </div>
-                    <button type="submit" class="btn" style="width:100%">Save PIN &amp; Open Portal</button>
+                    <button type="submit" class="btn" style="width:100%">Save PIN &amp; Open Appliance Console</button>
                   </form>
                 </div>
                 """
@@ -877,13 +970,13 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                     self._redirect("/setup-pin")
                     return
                 if portal.sessions.validate(self._session_token()):
-                    self._redirect("/timeline")
+                    self._redirect(portal.default_landing_route())
                     return
                 wait_s = portal.sessions.check_lockout(self._client_ip())
                 lock_err = f"Too many failed attempts. Please wait {wait_s}s." if wait_s else err
                 body = """
                 <div class="card login-box">
-                  <h2>Keystone Report Portal Sign In</h2>
+                  <h2>Keystone Appliance Console Sign In</h2>
                   <p class="muted">Enter your Portal password or Appliance Admin PIN.</p>
                   <form method="post" action="/login">
                     <div class="field" style="margin-bottom:16px">
@@ -899,23 +992,73 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                 ))
                 return
 
+            # JSON / Binary API GET endpoints return 401 JSON when unauthenticated
+            if route.startswith("/api/"):
+                if self._require_api_auth() is None:
+                    return
+                if route == "/api/timeline":
+                    payload = iv_lib.build_day_timeline_payload(
+                        portal.store,
+                        date_str=qs.get("date") or None,
+                        camera_id=qs.get("camera", "ALL"),
+                        summary_lang="en",
+                        refresh_llm=(qs.get("refresh") == "1"),
+                        llm_fn=portal.llm_fn,
+                    )
+                    self._send_json(200, payload)
+                    return
+                if route == "/api/monitor/status":
+                    self._send_json(200, portal.console.collect_monitor_snapshot())
+                    return
+                if route == "/api/config/state":
+                    self._send_json(200, portal.console.get_config_payload())
+                    return
+                if route == "/api/backup/download":
+                    try:
+                        fname, raw_arc, warns = portal.console.export_identity_backup_bytes()
+                    except Exception as exc:
+                        self._send_json(400, {"ok": False, "error": wc_lib.plain_text(exc)})
+                        return
+                    hdrs = {"Content-Disposition": f'attachment; filename="{fname}"'}
+                    if warns:
+                        hdrs["X-Keystone-Backup-Warnings"] = "; ".join(warns)[:240]
+                    self._send_bytes(200, raw_arc, "application/zstd", extra_headers=hdrs)
+                    return
+                if route == "/api/logs":
+                    try:
+                        lines_n = int(qs.get("lines") or 120)
+                        self._send_json(200, portal.console.collect_logs(qs.get("source", "keystone"), lines=lines_n))
+                    except Exception as exc:
+                        self._send_json(400, {"ok": False, "error": wc_lib.plain_text(exc)})
+                    return
+                m_job = re.match(r"^/api/jobs/([A-Za-z0-9_.-]+)$", route)
+                if m_job:
+                    job = portal.console.jobs.get_job(m_job.group(1))
+                    if job is None:
+                        self._send_json(404, {"ok": False, "error": "Job not found"})
+                    else:
+                        self._send_json(200, {"ok": True, "job": job})
+                    return
+                self._send_json(404, {"ok": False, "error": "Unknown API endpoint"})
+                return
+
             csrf = self._require_auth()
             if csrf is None:
                 return
 
-            if route == "/api/timeline":
-                payload = iv_lib.build_day_timeline_payload(
-                    portal.store,
-                    date_str=qs.get("date") or None,
-                    camera_id=qs.get("camera", "ALL"),
-                    summary_lang="en",
-                    refresh_llm=(qs.get("refresh") == "1"),
-                    llm_fn=portal.llm_fn,
-                )
-                self._send_json(200, payload)
+            if route == "/":
+                self._redirect(portal.default_landing_route())
                 return
-
-            if route in ("/", "/timeline"):
+            if route == "/monitor":
+                self._render_monitor(csrf, msg, err)
+                return
+            if route == "/wizard":
+                self._render_wizard(csrf, msg, err)
+                return
+            if route == "/config":
+                self._render_config(csrf, qs, msg, err)
+                return
+            if route == "/timeline":
                 self._render_timeline(csrf, qs, msg, err)
                 return
             if route == "/daily":
@@ -960,6 +1103,45 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                 return
 
             self._send_html(404, "<h1>404 Not Found</h1>")
+
+        def _render_monitor(self, csrf: str, msg: str, err: str) -> None:
+            snap = portal.console.collect_monitor_snapshot()
+            body = wc_lib.render_monitor_body(snap)
+            self._send_html(200, _portal_shell_html(
+                title="Live NOC Monitor",
+                active_nav="monitor",
+                body_html=body,
+                csrf_token=csrf,
+                flash_msg=msg,
+                flash_err=err,
+                wide_wrap=True,
+            ))
+
+        def _render_wizard(self, csrf: str, msg: str, err: str) -> None:
+            cfg = portal.console.get_config_payload()
+            body = wc_lib.render_wizard_body(cfg)
+            self._send_html(200, _portal_shell_html(
+                title="4-Step Setup Wizard",
+                active_nav="wizard",
+                body_html=body,
+                csrf_token=csrf,
+                flash_msg=msg,
+                flash_err=err,
+                wide_wrap=True,
+            ))
+
+        def _render_config(self, csrf: str, qs: dict[str, str], msg: str, err: str) -> None:
+            cfg = portal.console.get_config_payload()
+            body = wc_lib.render_config_body(cfg, active_tab=qs.get("tab", "protect"))
+            self._send_html(200, _portal_shell_html(
+                title="Appliance Configuration",
+                active_nav="config",
+                body_html=body,
+                csrf_token=csrf,
+                flash_msg=msg,
+                flash_err=err,
+                wide_wrap=True,
+            ))
 
         def _render_timeline(self, csrf: str, qs: dict[str, str], msg: str, err: str) -> None:
             avail_dates = iv_lib.list_available_dates(portal.store, limit=10)
@@ -1479,9 +1661,183 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
         # HTTP POST Routes
         # --------------------------------------------------------------
 
+        def _handle_api_post(self, route: str, qs: dict[str, str]) -> None:
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if route == "/api/backup/inspect-upload" and ctype == "application/octet-stream":
+                raw = self._read_raw_bytes(wc_lib.MAX_IDENTITY_UPLOAD_BYTES)
+                if self._require_api_auth(check_csrf=True) is None:
+                    return
+                try:
+                    staged = portal.console.stage_uploaded_identity_archive(qs.get("filename", "identity.tar.zst"), raw)
+                    self._send_json(200, {"ok": True, "staged": staged})
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": wc_lib.plain_text(exc)})
+                return
+
+            try:
+                data = self._read_json()
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": f"Malformed JSON payload: {wc_lib.plain_text(exc)}"})
+                return
+
+            if self._require_api_auth(check_csrf=True, payload=data) is None:
+                return
+
+            try:
+                if route == "/api/config/save":
+                    res = portal.console.save_settings_and_reload(
+                        data,
+                        network_action=bool(data.get("network_action")),
+                        wizard_finish=False,
+                        allow_address_in_use=bool(data.get("allow_address_in_use")),
+                    )
+                    self._send_json(200 if res.get("ok") else 400, res)
+                    return
+
+                if route == "/api/wizard/finish":
+                    res = portal.console.save_settings_and_reload(
+                        data,
+                        network_action=True,
+                        wizard_finish=True,
+                        allow_address_in_use=bool(data.get("allow_address_in_use")),
+                    )
+                    self._send_json(200 if res.get("ok") else 400, res)
+                    return
+
+                if route == "/api/config/probe-protect":
+                    self._send_json(200, portal.console.probe_protect(str(data.get("controller_ip") or "")))
+                    return
+
+                if route == "/api/config/network-revert":
+                    job = portal.console.start_network_revert_job()
+                    self._send_json(200, {"ok": True, "job": job})
+                    return
+
+                if route == "/api/config/gpu-autoconfig":
+                    job = portal.console.start_gpu_autoconfig_job()
+                    self._send_json(200, {"ok": True, "job": job})
+                    return
+
+                if route == "/api/models/action":
+                    act = str(data.get("action") or "").strip()
+                    if act == "refresh":
+                        self._send_json(200, {"ok": True, "models_cache": portal.console.get_config_payload()["hardware"]["models_cache"]})
+                        return
+                    job = portal.console.start_model_action_job(act)
+                    self._send_json(200, {"ok": True, "job": job})
+                    return
+
+                if route == "/api/backup/inspect-upload":
+                    raw_b64 = str(data.get("data_b64") or "")
+                    raw = base64.b64decode(raw_b64) if raw_b64 else b""
+                    staged = portal.console.stage_uploaded_identity_archive(str(data.get("filename") or "identity.tar.zst"), raw)
+                    self._send_json(200, {"ok": True, "staged": staged})
+                    return
+
+                if route == "/api/backup/usb-backup":
+                    res = portal.console.backup_identity_to_server_usb(str(data.get("usb_path") or ""))
+                    self._send_json(200, res)
+                    return
+
+                if route == "/api/backup/usb-inspect":
+                    staged = portal.console.stage_usb_latest_identity(str(data.get("usb_path") or ""))
+                    self._send_json(200, {"ok": True, "staged": staged})
+                    return
+
+                if route == "/api/backup/apply-restore":
+                    if not data.get("confirm"):
+                        self._send_json(400, {"ok": False, "error": "Explicit restore confirmation required."})
+                        return
+                    job = portal.console.start_apply_staged_restore_job(str(data.get("restore_token") or ""))
+                    self._send_json(200, {"ok": True, "job": job})
+                    return
+
+                if route == "/api/backup/cancel-restore":
+                    portal.console.cancel_staged_restore(str(data.get("restore_token") or ""))
+                    self._send_json(200, {"ok": True})
+                    return
+
+                if route == "/api/control/reload":
+                    if not data.get("confirm"):
+                        self._send_json(400, {"ok": False, "error": "Reload confirmation required."})
+                        return
+                    job = portal.console.start_reload_job()
+                    self._send_json(200, {"ok": True, "job": job})
+                    return
+
+                if route == "/api/control/reboot":
+                    if str(data.get("confirm") or "").strip() != "REBOOT":
+                        self._send_json(400, {"ok": False, "error": 'Confirmation token "REBOOT" required.'})
+                        return
+                    res = portal.console.schedule_power_action("reboot")
+                    self._send_json(200 if res.get("ok") else 400, res)
+                    return
+
+                if route == "/api/control/shutdown":
+                    if str(data.get("confirm") or "").strip() != "SHUTDOWN":
+                        self._send_json(400, {"ok": False, "error": 'Confirmation token "SHUTDOWN" required.'})
+                        return
+                    res = portal.console.schedule_power_action("shutdown")
+                    self._send_json(200 if res.get("ok") else 400, res)
+                    return
+
+                if route == "/api/control/test-audio":
+                    job = portal.console.start_test_audio_job()
+                    self._send_json(200, {"ok": True, "job": job})
+                    return
+
+                if route == "/api/control/reset-adoption":
+                    if str(data.get("confirm") or "").strip() not in ("RESET_ADOPTION", "RESET"):
+                        self._send_json(400, {"ok": False, "error": "Adoption reset confirmation required."})
+                        return
+                    job = portal.console.start_reset_adoption_job()
+                    self._send_json(200, {"ok": True, "job": job})
+                    return
+
+                if route == "/api/control/factory-reset":
+                    if str(data.get("confirm") or "").strip() != "RESET":
+                        self._send_json(400, {"ok": False, "error": 'Confirmation token "RESET" required.'})
+                        return
+                    job = portal.console.execute_in_portal_factory_reset(
+                        on_interview_store_wiped=portal.reinit_store_after_factory_reset,
+                        keep_network=bool(data.get("keep_network")),
+                    )
+                    self._send_json(200, {"ok": True, "job": job})
+                    return
+
+                if route == "/api/security/tty1-pin":
+                    res = portal.console.set_or_clear_tty1_pin(
+                        str(data.get("action") or "").strip(),
+                        str(data.get("pin") or ""),
+                    )
+                    self._send_json(200, res)
+                    return
+
+                if route == "/api/security/portal-pin":
+                    p1 = str(data.get("new_pin") or "").strip()
+                    p2 = str(data.get("confirm_pin") or "").strip()
+                    if p1 != p2:
+                        self._send_json(400, {"ok": False, "error": "New PIN confirmation did not match."})
+                        return
+                    portal.store.set_portal_secret(p1)
+                    self._send_json(200, {"ok": True, "message": "Web Portal PIN updated."})
+                    return
+
+                self._send_json(404, {"ok": False, "error": "Unknown API endpoint"})
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": wc_lib.plain_text(exc)})
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": wc_lib.plain_text(exc)})
+
         def do_POST(self) -> None:
             parsed = urlsplit(self.path)
             route = parsed.path.rstrip("/") or "/"
+            qs = {k: v[-1] for k, v in parse_qs(parsed.query).items() if v}
+
+            if route.startswith("/api/"):
+                self._handle_api_post(route, qs)
+                return
+
             form = self._read_form()
 
             if route == "/setup-pin":
@@ -1500,7 +1856,8 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                     return
                 tok, _ = portal.sessions.create_session()
                 cookie = f"{SESSION_COOKIE}={tok}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_TTL_SECONDS}"
-                self._redirect("/timeline?" + urlencode({"msg": "Portal PIN configured."}), extra_headers={"Set-Cookie": cookie})
+                landing = portal.default_landing_route()
+                self._redirect(landing + "?" + urlencode({"msg": "Portal PIN configured."}), extra_headers={"Set-Cookie": cookie})
                 return
 
             if route == "/login":
@@ -1513,7 +1870,7 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                     portal.sessions.clear_failures(ip)
                     tok, _ = portal.sessions.create_session()
                     cookie = f"{SESSION_COOKIE}={tok}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_TTL_SECONDS}"
-                    self._redirect("/timeline", extra_headers={"Set-Cookie": cookie})
+                    self._redirect(portal.default_landing_route(), extra_headers={"Set-Cookie": cookie})
                 else:
                     lock_s = portal.sessions.record_failure(ip)
                     msg = f"Invalid PIN. Locked for {lock_s}s." if lock_s else "Invalid PIN or password."
@@ -1682,8 +2039,17 @@ def build_server(
     port: int = 8090,
     start_scheduler: bool = True,
     llm_fn: Callable[..., str | None] | None = None,
+    app_paths: cfg_lib.AppliancePaths | None = None,
+    cmd_runner: Callable[[list[str], int], subprocess.CompletedProcess[str]] | None = None,
+    synchronous_jobs: bool = False,
 ) -> tuple[ThreadingHTTPServer, InterviewPortalApp]:
-    portal = InterviewPortalApp(store, llm_fn=llm_fn)
+    portal = InterviewPortalApp(
+        store,
+        llm_fn=llm_fn,
+        app_paths=app_paths,
+        cmd_runner=cmd_runner,
+        synchronous_jobs=synchronous_jobs,
+    )
     if start_scheduler:
         portal.start_scheduler()
     httpd = ThreadingHTTPServer((bind_host, port), make_handler_class(portal))

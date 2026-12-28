@@ -274,7 +274,15 @@ class PortalHttpAndCliTests(unittest.TestCase):
         self._td = tempfile.TemporaryDirectory()
         self.root = Path(self._td.name)
         self.ks_dir = self.root / "keystone"
-        self.paths = iv_lib.resolve_interview_paths(keystone_dir=self.ks_dir)
+        base_paths = iv_lib.resolve_interview_paths(keystone_dir=self.ks_dir)
+        self.paths = iv_lib.InterviewPaths(
+            keystone_dir=base_paths.keystone_dir,
+            state_dir=base_paths.state_dir,
+            interview_dir=base_paths.interview_dir,
+            db_path=base_paths.db_path,
+            reports_dir=base_paths.reports_dir,
+            appliance_state_path=self.root / "appliance.json",
+        )
         self.store = iv_lib.InterviewStore(self.paths)
         self.httpd, self.portal = portal_mod.build_server(
             self.store,
@@ -309,14 +317,18 @@ class PortalHttpAndCliTests(unittest.TestCase):
 
         setup_data = urllib.parse.urlencode({"pin": "4321", "pin_confirm": "4321"}).encode("utf-8")
         with opener.open(urllib.request.Request(f"{self.base}/setup-pin", data=setup_data, method="POST"), timeout=5) as r:
+            landing_page = r.read().decode("utf-8")
+        # Brand-new appliance (setup_completed=False) lands on the 4-Step Guided Setup Wizard (or NOC Monitor once setup_completed=True)
+        self.assertIn("4-Step Guided Appliance Setup Wizard", landing_page)
+        m_csrf = re.search(r'name="csrf-token" content="([^"]+)"', landing_page) or re.search(r'name="csrf_token" value="([^"]+)"', landing_page)
+        self.assertIsNotNone(m_csrf)
+        csrf = m_csrf.group(1)
+
+        with opener.open(f"{self.base}/timeline", timeout=5) as r:
             tl_page = r.read().decode("utf-8")
-        # Default landing page after login is the Per-Camera 3-Level Zoom Timeline (Hourly -> 15-Min -> Raw Script)
         self.assertIn("1 · Hourly (Default)", tl_page)
         self.assertIn("2 · 15-Min", tl_page)
         self.assertIn("3 · Raw Script", tl_page)
-        m_csrf = re.search(r'name="csrf_token" value="([^"]+)"', tl_page)
-        self.assertIsNotNone(m_csrf)
-        csrf = m_csrf.group(1)
 
         with opener.open(f"{self.base}/api/timeline", timeout=5) as r:
             api_tl = json.loads(r.read().decode("utf-8"))
@@ -365,6 +377,7 @@ class PortalHttpAndCliTests(unittest.TestCase):
 
         pairs = [
             (LIB_DIR / "interview_report_lib.py", "interview_report_lib.py"),
+            (LIB_DIR / "web_console_lib.py", "web_console_lib.py"),
             (BIN_DIR / "keystone-interview-portal.py", "keystone-interview-portal.py"),
             (BIN_DIR / "keystone-interview-ctl.py", "keystone-interview-ctl.py"),
         ]
@@ -377,6 +390,7 @@ class PortalHttpAndCliTests(unittest.TestCase):
 
         installed_checks = [
             (LIB_DIR / "interview_report_lib.py", Path("/usr/local/lib/keystone-appliance/interview_report_lib.py")),
+            (LIB_DIR / "web_console_lib.py", Path("/usr/local/lib/keystone-appliance/web_console_lib.py")),
             (BIN_DIR / "keystone-interview-portal.py", Path("/usr/local/bin/keystone-interview-portal")),
             (BIN_DIR / "keystone-interview-ctl.py", Path("/usr/local/bin/keystone-interview-ctl")),
         ]

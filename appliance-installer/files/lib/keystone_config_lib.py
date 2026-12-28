@@ -3160,6 +3160,7 @@ def factory_reset_full_deployment(
     paths: AppliancePaths,
     *,
     stop_services: bool = False,
+    stop_interview_service: bool = True,
     reset_network: bool = True,
 ) -> dict[str, Any]:
     """Permanently wipe ALL previous deployment data, secrets, certs, DB, transcripts, rollbacks & PIN for a new deployment.
@@ -3203,7 +3204,8 @@ def factory_reset_full_deployment(
                     ["docker", "compose", "--project-directory", str(paths.keystone_dir), "-f", str(aiport_yml), "down"],
                     60,
                 )
-            _run(paths, ["systemctl", "stop", "keystone-interview.service"], 30)
+            if stop_interview_service:
+                _run(paths, ["systemctl", "stop", "keystone-interview.service"], 30)
 
         # Read previous deployment endpoints BEFORE wiping .env / state / appliance.json so IP aliases & UFW rules
         # from the old site can be removed even if .env was damaged.
@@ -3342,7 +3344,7 @@ def factory_reset_full_deployment(
 
         save_appliance_meta(paths, ApplianceMeta())
 
-        if stop_services:
+        if stop_services and stop_interview_service:
             _run(paths, ["systemctl", "try-restart", "keystone-interview.service"], 30)
 
         return {
