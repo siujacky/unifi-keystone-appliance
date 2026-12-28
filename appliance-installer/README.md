@@ -37,6 +37,22 @@ sudo ./build-bundle.sh --include-local-nvdriver --include-cached-models
 
 Output archive: `dist/keystone-nvdriver-appliance.tar.zst` (+ `.sha256`, which names the archive by file name, so it verifies wherever both files are copied).
 
+### Zero-Touch Bootable Unattended USB / Hybrid ISO (`0` Questions From Power-On to Ready)
+
+To build a bootable **Debian 13 ("Trixie")** USB stick (or hybrid UEFI + BIOS `.iso`) that automatically wipes the target PC's primary internal NVMe/SATA disk, installs headless Debian 13, compiles `nvdriver`, copies all 15 pre-cached AI models offline, and opens `tty1` without asking a single interactive question:
+
+```bash
+# 1) Build a standalone bootable hybrid ISO (dist/keystone-debian13-unattended-amd64.iso):
+./build-unattended-usb.sh --include-local-nvdriver
+
+# 2) Build & flash directly onto a USB drive (/dev/sdX), appending a writable FAT32 answer
+#    partition (LABEL=KS_SEED with keystone-seed.conf & backups/) + offline 15-model cache (LABEL=KS_CACHE):
+sudo ./build-unattended-usb.sh --include-local-nvdriver --include-cached-models --write-usb /dev/sdX --yes
+```
+
+* **Editable `keystone-seed.conf` (`KS_SEED` FAT32 partition):** Edit on any Windows, macOS, or Linux machine before booting to pre-set `KEYSTONE_SEED_HOSTNAME`, `KEYSTONE_SEED_CONTROLLER_IP`, `KEYSTONE_SEED_ADMIN_PIN`, or `KEYSTONE_SEED_AIPORT2_IP` (plus optional `backups/keystone-identity-*.tar.zst` to clone an existing box automatically).
+* **Anti-Wipe-Loop Guard:** Leaving the USB stick plugged in across the post-install reboot is safe — GRUB detects `/etc/keystone-appliance/.os-installed` on the internal disk and boots the installed appliance instead of re-wiping.
+
 ---
 
 ## 3. Install on the New Computer

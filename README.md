@@ -122,7 +122,10 @@ cd unifi-keystone-appliance/appliance-installer
 # Build the portable installer bundle (or use prebuilt dist/keystone-nvdriver-appliance.tar.zst)
 ./build-bundle.sh
 
-# Copy dist/keystone-nvdriver-appliance.tar.zst to your new appliance PC, extract, and install:
+# OR create a 100% zero-question bootable Debian 13 USB stick (installs OS + nvdriver + all 15 AI models hands-free):
+sudo ./build-unattended-usb.sh --include-local-nvdriver --include-cached-models --write-usb /dev/sdX --yes
+
+# (Manual OS option) Copy dist/keystone-nvdriver-appliance.tar.zst to your new appliance PC, extract, and install:
 tar -I zstd -xf dist/keystone-nvdriver-appliance.tar.zst
 cd keystone-appliance-installer
 sudo ./install-appliance.sh

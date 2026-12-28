@@ -68,9 +68,21 @@ def make_sandbox_paths(tmp_path: Path) -> cfg_lib.AppliancePaths:
 
 class ApplianceInstallerTestSuite(unittest.TestCase):
     def test_01_shell_and_python_syntax(self) -> None:
-        for sh in (INSTALLER_ROOT / "install-appliance.sh", INSTALLER_ROOT / "build-bundle.sh"):
+        for sh in (
+            INSTALLER_ROOT / "install-appliance.sh",
+            INSTALLER_ROOT / "build-bundle.sh",
+            INSTALLER_ROOT / "build-unattended-usb.sh",
+            FILES_ROOT / "unattended/keystone-firstboot-install.sh",
+        ):
             res = subprocess.run(["bash", "-n", str(sh)], capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, f"bash -n failed for {sh}: {res.stderr}")
+        for posix_sh in (
+            FILES_ROOT / "unattended/early-net.sh",
+            FILES_ROOT / "unattended/early-disk.sh",
+            FILES_ROOT / "unattended/late-install.sh",
+        ):
+            res = subprocess.run(["sh", "-n", str(posix_sh)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, f"sh -n failed for {posix_sh}: {res.stderr}")
 
         py_files = [
             LIB_DIR / "keystone_config_lib.py",
@@ -610,6 +622,30 @@ class ApplianceInstallerTestSuite(unittest.TestCase):
             self.assertEqual(m8["aiport"]["_portTotal"], 2)
             self.assertEqual(m8["aiport"]["_portConnected"], 1)
             self.assertEqual([c["name"] for c in m8["aiport"]["pairedCameras"]], ["FrontDoor", "[P2] Backyard"])
+
+    def test_15_unattended_usb_builder_preseed_and_safety_guards(self) -> None:
+        preseed = (FILES_ROOT / "unattended/preseed.cfg").read_text(encoding="utf-8")
+        for required in (
+            "d-i preseed/early_command string /bin/sh /early-net.sh",
+            "d-i partman/early_command string /bin/sh /early-disk.sh",
+            "d-i partman/confirm boolean true",
+            "d-i partman/confirm_nooverwrite boolean true",
+            "d-i preseed/late_command string /bin/sh /cdrom/keystone/late-install.sh",
+            "d-i finish-install/reboot_in_progress note",
+        ):
+            self.assertIn(required, preseed)
+
+        seed = (FILES_ROOT / "unattended/keystone-seed.conf").read_text(encoding="utf-8")
+        self.assertIn('KEYSTONE_SEED_HOSTNAME="keystone-ai"', seed)
+        self.assertIn('KEYSTONE_SEED_CONTROLLER_IP=""', seed)
+
+        dry = subprocess.run(
+            ["bash", str(INSTALLER_ROOT / "build-unattended-usb.sh"), "--dry-run", "--include-local-nvdriver"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn("[DRY-RUN] Build zero-touch Debian 13 hybrid ISO", dry.stdout)
 
 
 if __name__ == "__main__":

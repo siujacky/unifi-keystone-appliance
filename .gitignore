@@ -77,6 +77,11 @@ AGENTS.local.md
 CLAUDE.md
 HANDOVER.md
 
+# Large generated bootable USB / ISO disk images
+*.iso
+*.iso.sha256
+*.img
+
 # OS / editor scratch files
 .DS_Store
 *~
