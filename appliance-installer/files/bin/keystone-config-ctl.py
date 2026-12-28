@@ -32,6 +32,8 @@ from keystone_config_lib import (  # noqa: E402
     create_identity_archive,
     discard_inspected_identity,
     factory_reset_adoption_identity,
+    factory_reset_full_deployment,
+    format_factory_reset_report,
     format_identity_restore_report,
     hold_signals,
     identity_backup_warnings,
@@ -341,6 +343,13 @@ def main() -> int:
 
     sub.add_parser("reset-adoption", help="Archive backup and reset Protect adoption identity")
 
+    p_fdef = sub.add_parser(
+        "factory-reset",
+        help="Wipe ALL previous deployment certs, settings, PIN, DB, transcripts & history for a new deployment (keeps AI models)",
+    )
+    p_fdef.add_argument("--yes", action="store_true", help="Confirm permanently wiping all previous setup data")
+    p_fdef.add_argument("--keep-network", action="store_true", help="Keep current OS static IP instead of resetting NIC to DHCP")
+
     p_rec = sub.add_parser("reconcile", help="Make the search database follow this unit's .env (always exits 0)")
     p_rec.add_argument("--if-pending", action="store_true", help="Only when the last run left something unfinished")
     p_rec.add_argument("--wait", default="60", metavar="N", help="Seconds to wait for the database to accept connections")
@@ -511,6 +520,24 @@ def main() -> int:
             # is held from here on as well: it must not come between the stop and the reload.
             with hold_signals(signal.SIGINT) as late:
                 _say(f"Protect adoption reset complete (rollback archive: {bkp})")
+                outcome, message = reload_keystone_service(paths)
+                _say(message)
+        return _exit_status(arrived + late, 1 if outcome == "failed" else 0)
+
+    if args.cmd == "factory-reset":
+        if not args.yes:
+            raise SystemExit(
+                "Factory reset refused: pass --yes to permanently wipe all Protect certs, DB, transcripts, PIN & settings."
+            )
+        with hold_signals(signal.SIGTERM, signal.SIGHUP) as arrived:
+            try:
+                report = factory_reset_full_deployment(paths, stop_services=True, reset_network=not args.keep_network)
+            except ValueError as exc:
+                raise SystemExit(str(exc))
+            except Exception as exc:  # noqa: BLE001
+                raise SystemExit(f"Factory default reset failed: {' '.join(str(exc).split()) or type(exc).__name__}")
+            with hold_signals(signal.SIGINT) as late:
+                _say("Factory default reset complete (ready for new deployment):", *format_factory_reset_report(report))
                 outcome, message = reload_keystone_service(paths)
                 _say(message)
         return _exit_status(arrived + late, 1 if outcome == "failed" else 0)

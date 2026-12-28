@@ -678,6 +678,191 @@ class ApplianceInstallerTestSuite(unittest.TestCase):
         self.assertIn("43d59d125312df2cfed9231deb1b77a4dd17fa142470a1f9e46e08eff9a046e5", inst)
         self.assertTrue((FILES_ROOT / "sbin/nvdriver-extract-gsp-boot-ucode").is_file())
 
+    def test_17_full_factory_default_reset_for_new_deployment(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            paths = make_sandbox_paths(tmp_path)
+            etc_dir = paths.appliance_state_path.parent
+            etc_dir.mkdir(parents=True, exist_ok=True)
+            (paths.root_prefix / "etc").mkdir(parents=True, exist_ok=True)
+            (paths.root_prefix / "etc/hostname").write_text("old-customer-nvr\n", encoding="utf-8")
+
+            # Populate full previous-deployment state: adoption certs, API keys, plates, PIN, DB, interview reports,
+            # rollback archives, network history, 2nd AI Port state, and 15 cached AI models (which MUST survive).
+            s = cfg_lib.load_all_settings(paths)
+            s.controller_ip = "10.88.1.1"
+            s.advertise_ip = "10.88.1.50"
+            s.trusted_peers = "10.88.1.2"
+            s.controller_api_key = "old-secret-protect-api-key"
+            s.vision_api_key = "old-cloud-vlm-secret"
+            s.vehicles_spec = "OLD999=Previous Site CEO Car"
+            s.web_lan_enabled = True
+            s.setup_completed = True
+            s.aiport2_enabled = True
+            s.aiport2_ip = "10.88.1.51"
+            s.aiport2_parent_iface = "eth0"
+            s.aiport2_subnet = "10.88.1.0/24"
+            s.aiport2_gateway = "10.88.1.1"
+            cfg_lib.save_all_settings(paths, s, check_network=False)
+
+            meta = cfg_lib.load_appliance_meta(paths)
+            cfg_lib.set_admin_pin(meta, "7391")
+            meta.network_mode = "static"
+            meta.network_iface = "eth0"
+            meta.static_ip_cidr = "10.88.1.50/24"
+            meta.static_gateway = "10.88.1.1"
+            cfg_lib.save_appliance_meta(paths, meta)
+
+            old_pg_pw = cfg_lib.read_env_map(paths.env_path)["KEYSTONE_PG_ADMIN_PASSWORD"]
+
+            # Runtime artifacts that must be 100% cleared
+            for rel in (
+                "state/device.crt",
+                "state/device.key",
+                "state/device-state.json",
+                "state/controller-control.pem",
+                "state/aiport/device.key",
+                "state/aiport/device-state.json",
+                "state/aiport-2/device.key",
+                "state/faces/gallery.sqlite3",
+                "state/interview/interview_room.sqlite3",
+                "state/interview/reports/daily/report.html",
+                "state/.vision-auto-enabled",
+                "state/.aiport2-ip-alias",
+                "state-aiport-2/device.key",
+                "pgdata/PG_VERSION",
+                "pgdata/base/16384/embeddings",
+                "ollama/id_ed25519",
+                "ollama/id_ed25519.pub",
+            ):
+                fp = paths.keystone_dir / rel
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_text("old-deployment-data\n", encoding="utf-8")
+
+            # Cached AI models & installer boot markers that MUST be preserved
+            for keep_rel in (
+                "state/models/yolox/dfine_x.onnx",
+                "whisper-cache/models--Systran--faster-whisper-large-v3/model.bin",
+                "ollama/models/blobs/sha256-qwen",
+            ):
+                kp = paths.keystone_dir / keep_rel
+                kp.parent.mkdir(parents=True, exist_ok=True)
+                kp.write_text("cached-model-weights\n", encoding="utf-8")
+
+            (etc_dir / "identity-rollback").mkdir(parents=True, exist_ok=True)
+            (etc_dir / "identity-rollback/pre-reset-identity-old.tar.zst").write_text("old-keys", encoding="utf-8")
+            (etc_dir / "network-backup/20260101").mkdir(parents=True, exist_ok=True)
+            (etc_dir / "network-backup/20260101/interfaces").write_text("address 10.88.1.50", encoding="utf-8")
+            (etc_dir / "network-last-apply.json").write_text("{}", encoding="utf-8")
+            (etc_dir / "firewall-synced.json").write_text('{"controller_ip":"10.88.1.1"}', encoding="utf-8")
+            (etc_dir / "reconcile-status.json").write_text("{}", encoding="utf-8")
+            (etc_dir / "tty1-pin-lock").write_text("5 99999.0\n", encoding="utf-8")
+            (etc_dir / "network-backends").write_text("ifupdown\n", encoding="utf-8")
+            (etc_dir / ".os-installed").write_text("2026-12-28T00:00:00Z\n", encoding="utf-8")
+
+            # CLI refuses factory-reset without --yes and changes nothing
+            ctl_cli = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(BIN_DIR / "keystone-config-ctl.py"),
+                    "--keystone-dir",
+                    str(paths.keystone_dir),
+                    "--state-json",
+                    str(paths.appliance_state_path),
+                    "factory-reset",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(ctl_cli.returncode, 0)
+            self.assertTrue((paths.keystone_dir / "state/device.key").is_file())
+
+            # Execute full factory reset
+            report = cfg_lib.factory_reset_full_deployment(paths, stop_services=False, reset_network=False)
+            self.assertTrue(report["models_preserved"])
+            self.assertEqual(report["rollbacks_removed"], 1)
+            self.assertEqual(report["ollama_keys_removed"], 2)
+
+            # Verify zero previous deployment files survive
+            for gone_rel in (
+                "state/device.crt",
+                "state/device.key",
+                "state/device-state.json",
+                "state/controller-control.pem",
+                "state/aiport/device.key",
+                "state/aiport-2",
+                "state/faces",
+                "state/interview/interview_room.sqlite3",
+                "state/interview/reports",
+                "state/.vision-auto-enabled",
+                "state/.aiport2-ip-alias",
+                "state-aiport-2/device.key",
+                "pgdata/PG_VERSION",
+                "pgdata/base",
+                "ollama/id_ed25519",
+                "ollama/id_ed25519.pub",
+            ):
+                self.assertFalse((paths.keystone_dir / gone_rel).exists(), f"{gone_rel} survived factory reset")
+
+            # Verify empty runtime directories & preserved 18 GB model caches
+            self.assertTrue((paths.keystone_dir / "state/aiport").is_dir())
+            self.assertTrue((paths.keystone_dir / "state/interview").is_dir())
+            self.assertTrue((paths.keystone_dir / "state/models/yolox/dfine_x.onnx").is_file())
+            self.assertTrue((paths.keystone_dir / "whisper-cache/models--Systran--faster-whisper-large-v3/model.bin").is_file())
+            self.assertTrue((paths.keystone_dir / "ollama/models/blobs/sha256-qwen").is_file())
+
+            # Verify /etc/keystone-appliance cleanup + preserved system markers
+            self.assertEqual(list((etc_dir / "identity-rollback").iterdir()), [])
+            self.assertFalse((etc_dir / "network-backup").exists())
+            self.assertFalse((etc_dir / "network-last-apply.json").exists())
+            self.assertFalse((etc_dir / "firewall-synced.json").exists())
+            self.assertFalse((etc_dir / "reconcile-status.json").exists())
+            self.assertFalse((etc_dir / "tty1-pin-lock").exists())
+            self.assertTrue((etc_dir / "network-backends").is_file())
+            self.assertTrue((etc_dir / ".os-installed").is_file())
+            self.assertEqual((paths.root_prefix / "etc/hostname").read_text(encoding="utf-8").strip(), "keystone-ai")
+
+            # Verify .env, config.yaml, and appliance.json are completely clean with a brand-new DB password
+            fresh_env = cfg_lib.read_env_map(paths.env_path)
+            self.assertNotEqual(fresh_env["KEYSTONE_PG_ADMIN_PASSWORD"], old_pg_pw)
+            self.assertEqual(len(fresh_env["KEYSTONE_PG_ADMIN_PASSWORD"]), 40)
+            self.assertEqual(fresh_env["KEYSTONE_CONTROLLER_IP"], "192.168.1.1")
+            for secret_k in (
+                "KEYSTONE_CONTROLLER_API_KEY",
+                "KEYSTONE_VISION_API_KEY",
+                "KEYSTONE_CONTROLLER_TRUSTED_PEERS",
+                "KEYSTONE_AIPORT2_ENABLED",
+                "KEYSTONE_AIPORT_IP",
+            ):
+                self.assertNotIn(secret_k, fresh_env)
+
+            fresh_s = cfg_lib.load_all_settings(paths)
+            self.assertFalse(fresh_s.setup_completed)
+            self.assertFalse(fresh_s.pin_enabled)
+            self.assertEqual(fresh_s.vehicles_spec, "")
+            self.assertFalse(fresh_s.web_lan_enabled)
+            self.assertFalse(fresh_s.aiport2_enabled)
+            fresh_meta = cfg_lib.load_appliance_meta(paths)
+            self.assertEqual(fresh_meta.pin_hash_hex, "")
+            self.assertEqual(fresh_meta.pin_salt_hex, "")
+            self.assertEqual(fresh_meta.static_ip_cidr, "")
+
+            # Verify tty1 Configurator button on Tab 7 & Tab 8 and responsive confirmation screen (80x25 & 140x34)
+            tui = load_module_from_path("keystone_tty1_factory_test", BIN_DIR / "keystone-tty1-console.py")
+            ctl = tui.ConfigTuiController(paths)
+            self.assertIn("act_factory_default", [f.key for f in ctl.fields_for_tab(6)])
+            self.assertIn("act_factory_default", [f.key for f in ctl.fields_for_tab(7)])
+            tui.trigger_field_action(ctl, tui.MenuField("act_factory_default", "Reset", "action"), lambda _m: None)
+            self.assertTrue(ctl.confirm_factory_default)
+            for cols, rows in ((80, 25), (140, 34)):
+                frame = [strip_ansi(ln) for ln in tui.render_config_frame(cols, rows, ctl)]
+                self.assertEqual(len(frame), rows)
+                self.assertTrue(all(len(ln) == cols for ln in frame))
+                self.assertIn("RESET TO FACTORY DEFAULT (NEW DEPLOYMENT)", " ".join(frame))
+                self.assertIn("[Y]", frame[-1])
+                self.assertIn("Cancel", frame[-1])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -3127,6 +3127,260 @@ def factory_reset_adoption_identity(paths: AppliancePaths, *, stop_keystone: boo
     return backup_path
 
 
+def _clear_dir_children(directory: Path, *, keep_dirs: frozenset[str] = frozenset()) -> list[str]:
+    """Delete every file, symlink, and subdirectory inside `directory`, except real directories in `keep_dirs`."""
+    cleared: list[str] = []
+    if not directory.is_dir() or directory.is_symlink():
+        return cleared
+    for child in sorted(directory.iterdir(), key=lambda p: p.name):
+        if child.name in keep_dirs and child.is_dir() and not child.is_symlink():
+            continue
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child)
+        else:
+            child.unlink(missing_ok=True)
+        cleared.append(child.name)
+    return cleared
+
+
+def _stop_container_for_reset(paths: AppliancePaths, name: str, *, remove: bool = False) -> bool:
+    """Stop (and optionally remove) a Docker container; raise ValueError if Docker hangs or it refuses to stop."""
+    stop = _run(paths, ["docker", "stop", "-t", "20", name], 60)
+    stopped = stop.rc == 0
+    if not stopped:
+        running = _run(paths, ["docker", "inspect", "-f", "{{.State.Running}}", name], 15)
+        if running.rc == 124 or (running.rc == 0 and running.out.strip() == "true"):
+            raise ValueError(f"Container {name} could not be stopped (docker stop exit code {stop.rc}). Nothing was changed.")
+    if remove:
+        _run(paths, ["docker", "rm", "-f", name], 30)
+    return stopped
+
+
+def factory_reset_full_deployment(
+    paths: AppliancePaths,
+    *,
+    stop_services: bool = False,
+    reset_network: bool = True,
+) -> dict[str, Any]:
+    """Permanently wipe ALL previous deployment data, secrets, certs, DB, transcripts, rollbacks & PIN for a new deployment.
+
+    Unlike `factory_reset_adoption_identity` (which only clears Protect mTLS certs and saves a rollback copy),
+    this resets the entire appliance to clean out-of-the-box factory defaults while keeping the ~18 GB of
+    pre-downloaded AI model caches (`state/models/`, `whisper-cache/`, `ollama/models/`) and `nvdriver` intact:
+      - Clears all `state/` files & subdirectories (Protect mTLS keys, tokens, faces, `state/interview/` SQLite &
+        generated HTML/PDF/ZIP reports, `.vision-auto-enabled`, `.aiport2-ip-alias`, `gpu-topology.json`) except `state/models/`
+      - Clears `state-aiport-2/`, removes any active 2nd Virtual AI Port IP alias, and tears down `keystone-aiport-2`
+      - Wipes `pgdata/` (PostgreSQL `Find Anything` vector search database) and generates a brand-new random DB password
+      - Deletes `ollama/id_ed25519` & `ollama/id_ed25519.pub` instance keys (preserving `ollama/models/` weights)
+      - Restores `config.yaml` from `config.default.yaml` and rewrites `.env` from scratch (clearing API keys, Protect IP,
+        trusted peers, pinned advertise IP, and manual GPU pins)
+      - Deletes ALL `identity-rollback/*` archives, `network-backup/*`, `network-last-apply.json`, `firewall-synced.json`,
+        `reconcile-status.json`, `tty1-pin-lock`, old UFW Protect/peer/web rules, resets hostname to `keystone-ai`,
+        resets static NIC back to DHCP (when `reset_network=True` and drivable), and resets `appliance.json`
+        (`setup_completed=False`, Admin PIN disabled) so `tty1` opens Step 1/4 of the First-Boot Guided Setup Wizard.
+    """
+    rdir = _identity_rollback_dir(paths)
+    lock_fd = os.open(rdir, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("A restore or reset is running on this unit. Nothing was changed.") from None
+
+        stopped_ks = False
+        if stop_services:
+            stopped_ks = _stop_container_for_reset(paths, "keystone", remove=True)
+            try:
+                _stop_container_for_reset(paths, "keystone-postgres", remove=True)
+            except BaseException:
+                if stopped_ks:
+                    _run(paths, ["docker", "start", "keystone"], 60)
+                raise
+            aiport_yml = paths.keystone_dir / "docker-compose.aiport.yml"
+            if aiport_yml.is_file():
+                _run(
+                    paths,
+                    ["docker", "compose", "--project-directory", str(paths.keystone_dir), "-f", str(aiport_yml), "down"],
+                    60,
+                )
+            _run(paths, ["systemctl", "stop", "keystone-interview.service"], 30)
+
+        # Read previous deployment endpoints BEFORE wiping .env / state / appliance.json so IP aliases & UFW rules
+        # from the old site can be removed even if .env was damaged.
+        try:
+            prev_env = read_env_map(paths.env_path)
+        except (OSError, UnicodeDecodeError, ValueError):
+            prev_env = {}
+        prev_meta = load_appliance_meta(paths)
+
+        # 1. Remove active 2nd Virtual AI Port secondary IP alias if present.
+        alias_marker = paths.state_dir / ".aiport2-ip-alias"
+        removed_alias = ""
+        old_cidr, old_iface = "", ""
+        if alias_marker.is_file():
+            with contextlib.suppress(OSError):
+                parts = alias_marker.read_text(encoding="utf-8", errors="ignore").strip().split()
+                if len(parts) == 2:
+                    old_cidr, old_iface = parts[0], parts[1]
+        if old_cidr and old_iface:
+            _run(paths, ["ip", "addr", "del", old_cidr, "dev", old_iface], 10)
+            removed_alias = f"{old_cidr} on {old_iface}"
+        ap2_ip = prev_env.get("KEYSTONE_AIPORT_IP", "").strip()
+        if ap2_ip:
+            with contextlib.suppress(ValueError):
+                ipaddress.IPv4Address(ap2_ip)
+                ap2_iface = prev_env.get("KEYSTONE_AIPORT_PARENT_IFACE", "").strip() or prev_meta.network_iface.strip()
+                prefix = 24
+                if prev_env.get("KEYSTONE_AIPORT_SUBNET", "").strip():
+                    with contextlib.suppress(ValueError):
+                        prefix = ipaddress.IPv4Network(prev_env["KEYSTONE_AIPORT_SUBNET"].strip(), strict=False).prefixlen
+                cand_cidr = f"{ap2_ip}/{prefix}"
+                if ap2_iface and (cand_cidr, ap2_iface) != (old_cidr, old_iface):
+                    _run(paths, ["ip", "addr", "del", cand_cidr, "dev", ap2_iface], 10)
+                    removed_alias = removed_alias or f"{cand_cidr} on {ap2_iface}"
+
+        # 2. Remove UFW firewall allow rules scoped to the previous deployment's Protect Console, peers & web UI.
+        ufw_removed = 0
+        if paths.runner is not None or paths.root_prefix == Path("/"):
+            ufw_bin = _find_ufw(paths)
+            if ufw_bin:
+                del_rules: list[list[str]] = list(_stale_rules(paths, ApplianceSettings(controller_ip="", trusted_peers="")))
+                prev_ctrl = prev_env.get("KEYSTONE_CONTROLLER_IP", "").strip()
+                prev_peers = prev_env.get("KEYSTONE_CONTROLLER_TRUSTED_PEERS", "").strip()
+                if prev_ctrl:
+                    for r in _source_rules(ApplianceSettings(controller_ip=prev_ctrl, trusted_peers=prev_peers)):
+                        gone = ["delete", *r[: r.index("comment")]]
+                        if gone not in del_rules:
+                            del_rules.append(gone)
+                for extra_rule in (["delete", "allow", "8088/tcp"], ["delete", "allow", "8090/tcp"]):
+                    if extra_rule not in del_rules:
+                        del_rules.append(extra_rule)
+                for rule in del_rules:
+                    res = _run(paths, [ufw_bin, *rule], 15)
+                    if res.rc == 0:
+                        ufw_removed += 1
+                    if res.rc == 124:
+                        break
+                _run(paths, [ufw_bin, "allow", "22/tcp"], 15)
+
+        # 3. Return static network interface to DHCP for plug-and-play deployment at the new site (when drivable).
+        net_note = "DHCP default"
+        if reset_network:
+            iface = prev_meta.network_iface.strip()
+            if not iface and paths.root_prefix == Path("/") and paths.runner is None:
+                iface = detect_default_route()[0]
+            if iface:
+                probe = probe_network(paths, iface)
+                if probe.drivable and probe.saved is not None and probe.saved.mode == "static":
+                    net_rep = apply_network(paths, ApplianceSettings(network_iface=iface, network_mode="dhcp"))
+                    net_note = net_rep.headline or f"{iface} -> {net_rep.status}"
+                elif probe.saved is not None:
+                    net_note = f"{iface} ({probe.saved.mode.upper()})"
+
+        # 4. Reset appliance OS hostname to default "keystone-ai".
+        host_step = apply_hostname(paths, ApplianceSettings(system_hostname="keystone-ai"))
+
+        # 5. Wipe state/ (keeping ONLY state/models/), state-aiport-2/, pgdata/, and ollama/id_ed25519*.
+        paths.state_dir.mkdir(parents=True, exist_ok=True)
+        state_cleared = _clear_dir_children(paths.state_dir, keep_dirs=frozenset({"models"}))
+        for sub_name in ("aiport", "interview"):
+            sub_dir = paths.state_dir / sub_name
+            sub_dir.mkdir(parents=True, exist_ok=True)
+            with contextlib.suppress(OSError):
+                os.chmod(sub_dir, 0o700)
+                os.chown(sub_dir, KEYSTONE_UID, KEYSTONE_GID)
+        with contextlib.suppress(OSError):
+            os.chmod(paths.state_dir, 0o700)
+            os.chown(paths.state_dir, KEYSTONE_UID, KEYSTONE_GID)
+
+        ap2_dir = paths.keystone_dir / "state-aiport-2"
+        ap2_cleared = _clear_dir_children(ap2_dir)
+        if ap2_dir.is_dir():
+            with contextlib.suppress(OSError):
+                os.chmod(ap2_dir, 0o700)
+                os.chown(ap2_dir, KEYSTONE_UID, KEYSTONE_GID)
+
+        pg_dir = paths.keystone_dir / "pgdata"
+        pg_cleared = _clear_dir_children(pg_dir)
+        if pg_dir.is_dir():
+            with contextlib.suppress(OSError):
+                os.chmod(pg_dir, 0o700)
+
+        ollama_keys_removed = 0
+        ollama_dir = paths.keystone_dir / "ollama"
+        if ollama_dir.is_dir():
+            for kname in ("id_ed25519", "id_ed25519.pub"):
+                kp = ollama_dir / kname
+                if kp.exists() or kp.is_symlink():
+                    kp.unlink(missing_ok=True)
+                    ollama_keys_removed += 1
+
+        # 6. Restore clean config.yaml from config.default.yaml & regenerate .env from scratch with new DB password.
+        default_cfg = (
+            paths.default_config_path.read_text(encoding="utf-8")
+            if paths.default_config_path.is_file()
+            else "state_dir: /state\nlog_level: INFO\n"
+        )
+        _atomic_write_text(paths.config_path, default_cfg, mode=0o640, preserve_owner=False)
+        with contextlib.suppress(OSError):
+            os.chown(paths.config_path, 0, KEYSTONE_GID)
+
+        paths.env_path.unlink(missing_ok=True)
+        ensure_initial_env(paths)
+
+        # 7. Wipe ALL rollback archives, network backups/journals, firewall records, PIN locks & appliance.json.
+        rollbacks_removed = len(_clear_dir_children(rdir))
+        etc_dir = paths.appliance_state_path.parent
+        shutil.rmtree(etc_dir / netlib.BACKUP_DIR_NAME, ignore_errors=True)
+        for fname in (
+            netlib.JOURNAL_FILE_NAME,
+            FIREWALL_RECORD_NAME,
+            RECONCILE_STATUS_NAME,
+            "tty1-pin-lock",
+        ):
+            (etc_dir / fname).unlink(missing_ok=True)
+
+        save_appliance_meta(paths, ApplianceMeta())
+
+        if stop_services:
+            _run(paths, ["systemctl", "try-restart", "keystone-interview.service"], 30)
+
+        return {
+            "state_cleared": state_cleared,
+            "aiport2_cleared": len(ap2_cleared),
+            "aiport2_alias_removed": removed_alias,
+            "pgdata_wiped": bool(pg_cleared) or pg_dir.is_dir(),
+            "rollbacks_removed": rollbacks_removed,
+            "ollama_keys_removed": ollama_keys_removed,
+            "ufw_rules_removed": ufw_removed,
+            "hostname": "keystone-ai",
+            "hostname_warning": host_step.warning,
+            "network_note": net_note,
+            "models_preserved": (paths.state_dir / "models").is_dir(),
+        }
+    finally:
+        os.close(lock_fd)
+
+
+def format_factory_reset_report(report: dict[str, Any]) -> list[str]:
+    """Human-readable summary lines after `factory_reset_full_deployment`."""
+    cleared = report.get("state_cleared") or []
+    lines = [
+        f"Protect identity, faces & transcripts wiped: {len(cleared)} state item(s) cleared",
+        "PostgreSQL Find Anything database (pgdata/): WIPED & new random DB admin key generated",
+        "Configuration (.env, config.yaml, license plates, API keys & Admin PIN): RESET TO FACTORY DEFAULT",
+        f"Identity rollback archives & network history cleared: {report.get('rollbacks_removed', 0)} archive(s) deleted",
+        f"Hostname & network: {report.get('hostname', 'keystone-ai')} | {report.get('network_note', 'DHCP default')}",
+        f"Pre-cached GPU AI models (state/models, whisper-cache, ollama/models): {'KEPT INTACT' if report.get('models_preserved') else 'READY TO DOWNLOAD'}",
+        "Next step: Complete the 4-Step First-Boot Guided Setup Wizard for the new deployment.",
+    ]
+    if report.get("aiport2_alias_removed"):
+        lines.insert(3, f"2nd Virtual AI Port IP alias removed: {report['aiport2_alias_removed']}")
+    if report.get("hostname_warning"):
+        lines.append(f"Warning: {report['hostname_warning']}")
+    return lines
+
+
 _SYSTEM_MOUNTS = ("/", "/boot", "/efi", "/usr", "/var", "/home", "[SWAP]")
 
 

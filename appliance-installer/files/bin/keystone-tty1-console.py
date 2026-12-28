@@ -68,6 +68,8 @@ from keystone_config_lib import (  # noqa: E402
     detect_default_route,
     discard_inspected_identity,
     factory_reset_adoption_identity,
+    factory_reset_full_deployment,
+    format_factory_reset_report,
     hold_signals,
     identity_backup_warnings,
     inspect_latest_identity_on_usb,
@@ -1278,6 +1280,7 @@ class ConfigTuiController:
         self.banner_deadline: float = 0.0
         self.confirm_discard: bool = False
         self.confirm_reset_adoption: bool = False
+        self.confirm_factory_default: bool = False
         # The inspect result of a USB backup that waits for the operator's Y; its private copy is on disk meanwhile.
         self.confirm_usb_restore: dict[str, Any] | None = None
 
@@ -1547,6 +1550,7 @@ class ConfigTuiController:
                 MenuField("act_usb_backup", "[ Backup 11 KB Protect Identity + Config to USB ]", "action", help_text="Writes keystone-identity-<host>-<timestamp>.tar.zst to USB #1"),
                 MenuField("act_usb_restore", "[ Restore Latest Protect Identity + Config from USB ]", "action", help_text="Imports newest keystone-identity-*.tar.zst from USB #1 & reloads"),
                 MenuField("act_reset_adoption", "[ Factory-Reset Protect Adoption Identity ]", "action", help_text="Saves local backup then clears certs/tokens to pair a new NVR"),
+                MenuField("act_factory_default", "[ Reset Appliance to Factory Default (New Deployment) ]", "action", help_text="Wipes ALL certs, DB, transcripts, PIN & settings (keeps 15 AI models)"),
             ]
         # system
         return [
@@ -1556,6 +1560,7 @@ class ConfigTuiController:
             MenuField("act_test_audio", "[ Test Shutdown Beeps & Neural Voice Audio ]", "action", help_text="Plays announcement across Analog, HDMI/DP, and piezo buzzer"),
             MenuField("act_logs_keystone", "[ View Live Keystone Container Logs ]", "action"),
             MenuField("act_logs_nvdriver", "[ View Kernel nvdriver (nvidia_rs) Logs ]", "action"),
+            MenuField("act_factory_default", "[ Reset Appliance to Factory Default (New Deployment) ]", "action", help_text="Wipes ALL certs, DB, transcripts, PIN & settings (keeps 15 AI models)"),
             MenuField("act_open_wizard", "[ Re-Run 4-Step First-Boot Guided Setup Wizard ]", "action"),
         ]
 
@@ -1858,6 +1863,43 @@ def render_restore_confirm(out: list[str], cols: int, rows: int, inspected: dict
     return out[:rows]
 
 
+def render_factory_reset_confirm(out: list[str], cols: int, rows: int) -> list[str]:
+    """Full-screen confirmation before wiping all previous deployment data for a brand-new deployment."""
+    items_wiped = (
+        "- UniFi Protect mTLS adoption certs, private keys, tokens & ALL rollback archives",
+        "- Protect Console IP, API keys, trusted peers, UFW rules & 2nd Virtual AI Port IP",
+        "- PostgreSQL Find Anything search DB (pgdata/) & enrolled face recognition data",
+        "- Interview Room transcripts, actions, 15m/1h summaries & generated reports",
+        "- Custom config.yaml / .env settings, known license plates, hostname & Admin PIN",
+    )
+    body: list[str] = [
+        f"{RED}{BOLD}PERMANENTLY WIPED (0 data left from previous deployment):{RST}",
+        *(piece for item in items_wiped for piece in wrap_ansi(f"  {item}", max(20, cols - 2))),
+        "",
+        f"{GRN}{BOLD}KEPT INTACT (offline-ready for the new deployment):{RST}",
+        *wrap_ansi(
+            "  - Open-source nvdriver (nvidia_rs), Docker CUDA containers & all 15 cached GPU AI models (state/models, whisper-cache, ollama/models)",
+            max(20, cols - 2),
+        ),
+        "",
+        *wrap_ansi(
+            f"{YLW}After reset, containers restart clean and tty1 opens Step 1/4 of the First-Boot Guided Setup Wizard.{RST}",
+            max(20, cols - 2),
+        ),
+    ]
+    out.append(sec_header("RESET TO FACTORY DEFAULT (NEW DEPLOYMENT) - NOTHING CHANGED YET", cols))
+    for ln in body[: max(0, rows - 6)]:
+        out.append(pad_ansi(" " + ln, cols))
+    while len(out) < rows - 2:
+        out.append(" " * cols)
+    out.append(pad_ansi(f"{BLU}{'-' * cols}{RST}", cols))
+    prompt = " WIPE ALL PREVIOUS SETUP DATA & FACTORY-RESET?   [Y] = Reset   [N / Esc] = Cancel "
+    if len(prompt) > cols:
+        prompt = " WIPE ALL SETUP DATA & FACTORY-RESET?  [Y]=Reset  [N/Esc]=Cancel "
+    out.append(f"{BG_DANGER}{center_ansi(prompt, cols)}{RST}")
+    return out[:rows]
+
+
 def banner_rows(ctl: ConfigTuiController, cols: int, most: int) -> list[str]:
     """The banner while it is due, else nothing. A text longer than the bottom row takes rows above it, up to `most`;
     what does not fit even then ends in three dots."""
@@ -1902,6 +1944,9 @@ def render_config_frame(cols: int, rows: int, ctl: ConfigTuiController) -> list[
 
     if ctl.confirm_usb_restore is not None:
         return render_restore_confirm(out, cols, rows, ctl.confirm_usb_restore, ctl.dirty)
+
+    if ctl.confirm_factory_default:
+        return render_factory_reset_confirm(out, cols, rows)
 
     # Modal overlay (logs / command output)
     if ctl.modal_title:
@@ -2048,6 +2093,9 @@ def render_wizard_frame(cols: int, rows: int, ctl: ConfigTuiController) -> list[
 
     if ctl.confirm_usb_restore is not None:
         return render_restore_confirm(out, cols, rows, ctl.confirm_usb_restore, ctl.dirty)
+
+    if ctl.confirm_factory_default:
+        return render_factory_reset_confirm(out, cols, rows)
 
     if ctl.modal_title:
         return render_config_frame(cols, rows, ctl)
@@ -2591,6 +2639,68 @@ def run_adoption_reset(ctl: ConfigTuiController, redraw_busy: Any) -> None:
         ctl.set_banner(BG_OK, f"Protect adoption reset & reloaded ({saved})", seconds=8.0)
 
 
+def run_factory_default_reset(ctl: ConfigTuiController, redraw_busy: Any) -> bool:
+    """Wipe all deployment data for a brand-new site, restart clean containers, and switch tty1 to Wizard Step 1."""
+    kdir = str(ctl.paths.keystone_dir)
+    redraw_busy("FACTORY DEFAULT RESET — STOPPING SERVICES & WIPING ALL PREVIOUS SETUP DATA...")
+    stop = run_privileged([*compose_argv(kdir), "stop", "keystone", "postgres"], timeout=60)
+    if stop.returncode != 0:
+        ctl.set_banner(BG_DANGER, "FACTORY RESET ABORTED: could not stop Keystone/Postgres", seconds=8.0)
+        return False
+    run_privileged(["/usr/bin/docker", "rm", "-f", "keystone", "keystone-postgres"], timeout=30)
+    if (ctl.paths.keystone_dir / "docker-compose.aiport.yml").is_file():
+        run_privileged([*aiport_compose_argv(kdir), "down"], timeout=60)
+    run_privileged(["/usr/bin/systemctl", "stop", "keystone-interview.service"], timeout=30)
+
+    try:
+        report = factory_reset_full_deployment(ctl.paths, stop_services=False)
+    except ValueError as exc:
+        failure = f"FACTORY RESET REFUSED: {plain_text(exc)}"
+        reload_stack(ctl.paths)
+        _HTTP_JSON_CACHE.clear()
+        ctl.refresh_after_reload()
+        ctl.set_banner(BG_DANGER, failure, seconds=10.0)
+        return False
+    except Exception as exc:
+        failure = f"FACTORY RESET FAILED: {plain_text(exc) or type(exc).__name__}"
+        reload_stack(ctl.paths)
+        _HTTP_JSON_CACHE.clear()
+        ctl.refresh_after_reload()
+        ctl.set_banner(BG_DANGER, failure, seconds=10.0)
+        return False
+
+    redraw_busy("FACTORY DEFAULT WIPE DONE — INITIALIZING CLEAN DATABASE & CONTAINERS...")
+    run_privileged(["/usr/bin/systemctl", "try-restart", "keystone-interview.service"], timeout=30)
+    reload_style, reload_msg = reload_stack(ctl.paths)
+    _HTTP_JSON_CACHE.clear()
+
+    ctl.guess_controller = True
+    ctl.wizard_step = 0
+    ctl.row_idx = 0
+    ctl.wizard_preset = "auto"
+    ctl.wizard_pin = ""
+    ctl.address_in_use = None
+    ctl.last_net = None
+    ctl.interrupted = False
+    ctl.last_probe_msg = "Not tested yet — press Enter on [Test Protect Reachability]"
+    ctl.reload_from_disk()
+
+    headline = (
+        "FACTORY DEFAULT RESET COMPLETE — READY FOR NEW DEPLOYMENT"
+        if reload_style == BG_OK
+        else f"FACTORY DEFAULT RESET DONE — {plain_text(reload_msg)}"
+    )
+    colour = {BG_OK: GRN, BG_WARN: YLW}.get(reload_style, RED)
+    report_lines = [
+        f"{colour}{headline}{RST}",
+        *(plain_text(ln) for ln in format_factory_reset_report(report)),
+        f"Stack reload: {plain_text(reload_msg)}",
+    ]
+    ctl.open_modal("FACTORY DEFAULT RESET REPORT", report_lines, report=True)
+    ctl.set_banner(reload_style, headline, seconds=15.0)
+    return True
+
+
 def trigger_field_action(
     ctl: ConfigTuiController,
     field: MenuField,
@@ -2698,6 +2808,10 @@ def trigger_field_action(
 
     if k == "act_reset_adoption":
         ctl.confirm_reset_adoption = True
+        return None
+
+    if k == "act_factory_default":
+        ctl.confirm_factory_default = True
         return None
 
     if k == "act_set_pin":
@@ -3067,7 +3181,12 @@ def main() -> int:
                     if ctl.interrupted:
                         status_msg = ctl.banner
                         status_deadline = now + 30.0
-                asking = ctl.edit_field is not None or ctl.modal_title != "" or ctl.confirm_usb_restore is not None
+                asking = (
+                    ctl.edit_field is not None
+                    or ctl.modal_title != ""
+                    or ctl.confirm_usb_restore is not None
+                    or ctl.confirm_factory_default
+                )
                 if mode == "wizard" and now >= next_route_check and not (ctl.dirty or asking or pending_keys):
                     ctl.follow_default_route()
                     next_route_check = time.monotonic() + ROUTE_CHECK_S
@@ -3258,6 +3377,23 @@ def main() -> int:
                     continue
 
                 # ---------------- CONFIRMATIONS IN CONFIG ----------------
+                if ctl.confirm_factory_default:
+                    if key in ("y", "Y"):
+                        ctl.confirm_factory_default = False
+                        did_reset = run_factory_default_reset(
+                            ctl,
+                            lambda msg: (ctl.set_banner(BG_WARN, msg, 30.0), draw_lines(render_config_frame(cols, rows, ctl))),
+                        )
+                        discard_typeahead(stdin_fd, pending_keys)
+                        if did_reset:
+                            pin_failures = 0
+                            pin_locked_until = 0.0
+                            mode = "wizard"
+                    elif key in ("n", "N", "\x1b"):
+                        ctl.confirm_factory_default = False
+                        ctl.set_banner(BG_WARN, "FACTORY DEFAULT RESET CANCELLED — NOTHING WAS CHANGED", seconds=5.0)
+                    continue
+
                 if ctl.confirm_reset_adoption:
                     if key in ("y", "Y"):
                         ctl.confirm_reset_adoption = False
