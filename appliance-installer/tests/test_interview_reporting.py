@@ -384,6 +384,7 @@ class PortalHttpAndCliTests(unittest.TestCase):
 
         pairs = [
             (LIB_DIR / "interview_report_lib.py", "interview_report_lib.py"),
+            (LIB_DIR / "mediamtx_hub_lib.py", "mediamtx_hub_lib.py"),
             (LIB_DIR / "web_console_lib.py", "web_console_lib.py"),
             (BIN_DIR / "keystone-interview-portal.py", "keystone-interview-portal.py"),
             (BIN_DIR / "keystone-interview-ctl.py", "keystone-interview-ctl.py"),
@@ -397,6 +398,7 @@ class PortalHttpAndCliTests(unittest.TestCase):
 
         installed_checks = [
             (LIB_DIR / "interview_report_lib.py", Path("/usr/local/lib/keystone-appliance/interview_report_lib.py")),
+            (LIB_DIR / "mediamtx_hub_lib.py", Path("/usr/local/lib/keystone-appliance/mediamtx_hub_lib.py")),
             (LIB_DIR / "web_console_lib.py", Path("/usr/local/lib/keystone-appliance/web_console_lib.py")),
             (BIN_DIR / "keystone-interview-portal.py", Path("/usr/local/bin/keystone-interview-portal")),
             (BIN_DIR / "keystone-interview-ctl.py", Path("/usr/local/bin/keystone-interview-ctl")),

@@ -88,6 +88,7 @@ class ApplianceInstallerTestSuite(unittest.TestCase):
             LIB_DIR / "keystone_config_lib.py",
             LIB_DIR / "keystone_network_lib.py",
             LIB_DIR / "interview_report_lib.py",
+            LIB_DIR / "mediamtx_hub_lib.py",
             LIB_DIR / "web_console_lib.py",
             BIN_DIR / "keystone-config-ctl.py",
             BIN_DIR / "gpu-autoconfig.py",

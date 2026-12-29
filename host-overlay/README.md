@@ -12,7 +12,7 @@ sudo git clone https://github.com/seeARMS/keystone.git /opt/keystone
 
 # 2. Copy the overlay files (leaves upstream container image 100% untouched via sitecustomize.py:ro)
 sudo cp -r gpu_all scripts sounds /opt/keystone/
-sudo cp docker-compose.cuda.yml docker-compose.ollama.yml docker-compose.whisper.yml /opt/keystone/
+sudo cp docker-compose.cuda.yml docker-compose.ollama.yml docker-compose.whisper.yml docker-compose.mediamtx.yml /opt/keystone/
 sudo cp .env.example /opt/keystone/.env
 sudo cp config.appliance.example.yaml /opt/keystone/config.yaml
 sudo chmod 0600 /opt/keystone/.env

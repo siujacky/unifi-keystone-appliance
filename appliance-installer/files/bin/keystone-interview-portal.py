@@ -1167,9 +1167,11 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
 
         def _full_config_payload(self) -> dict[str, Any]:
             base = portal.console.get_config_payload()
+            rooms = iv_lib.discover_cameras(portal.store)
             base["portal_settings"] = portal.store.get_settings()
-            base["rooms"] = iv_lib.discover_cameras(portal.store)
+            base["rooms"] = rooms
             base["viewer_pin_enabled"] = portal.store.has_viewer_secret()
+            base["mediamtx"] = portal.console.get_mediamtx_state(include_admin_fields=True, fallback_rooms=rooms)
             return base
 
         # --------------------------------------------------------------
@@ -1317,6 +1319,21 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
 
                 if route == "/api/monitor/status":
                     self._send_json(200, portal.console.collect_monitor_snapshot())
+                    return
+
+                if route == "/api/mediamtx/state":
+                    _, req_role = auth
+                    rooms = iv_lib.discover_cameras(portal.store)
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "mediamtx": portal.console.get_mediamtx_state(
+                                include_admin_fields=(req_role == "admin"),
+                                fallback_rooms=rooms,
+                            ),
+                        },
+                    )
                     return
 
                 if route == "/api/config/state":
@@ -2323,6 +2340,12 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                         self._send_json(200, {"ok": True, "viewer_pin_enabled": True, "message": "Staff / Viewer Passcode enabled."})
                         return
                     self._send_json(400, {"ok": False, "error": "Unknown viewer PIN action."})
+                    return
+
+                if route == "/api/mediamtx/save":
+                    rooms = iv_lib.discover_cameras(portal.store)
+                    res = portal.console.save_mediamtx_state(data, fallback_rooms=rooms)
+                    self._send_json(200 if res.get("ok") else 400, res)
                     return
 
                 if route == "/api/config/save":

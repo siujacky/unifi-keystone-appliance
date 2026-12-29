@@ -11,6 +11,7 @@ services:
     volumes:
       - ./gpu_all/sitecustomize.py:/usr/local/lib/python3.12/site-packages/sitecustomize.py:ro
       - ./scripts/interview_report_lib.py:/usr/local/lib/python3.12/site-packages/interview_report_lib.py:ro
+      - ./scripts/mediamtx_hub_lib.py:/usr/local/lib/python3.12/site-packages/mediamtx_hub_lib.py:ro
     environment:
       NVIDIA_VISIBLE_DEVICES: ${KEYSTONE_VISIBLE_DEVICES:-all}
       NVIDIA_DRIVER_CAPABILITIES: compute,utility,video

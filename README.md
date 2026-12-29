@@ -48,6 +48,12 @@ Turnkey **NVIDIA CUDA + Open-Source `nvdriver` Bare-Metal Appliance Stack** for 
    * **Hierarchical English `15-Minute` → `1-Hour` Summaries:** Every 15 minutes (`:00`, `:15`, `:30`, `:45`), active camera transcripts (whatever language was spoken) and actions are summarized into **English** via local **`Ollama qwen3.5:9b`** (`summaries_15m`); every hour (`:00`), `summaries_1h` is synthesized **directly from that hour's 15-minute summaries**.
    * **Interactive Per-Camera 3-Level Zoom Timeline & Print Preview Studio (`/timeline` + `keystone-interview-ctl`):** Shows each camera as a **24-Hour Timeline** at **Hourly** summary zoom — click/Ctrl+scroll in once for **15-Minute** summaries, and zoom in further for the **Raw Verbatim Script** (plus Daily Digests & Official Participant Copy `.ZIP` packages with `SHA256SUMS.txt` and per-participant signature blocks).
 
+7. **MediaMTX Zero-Copy Video Stream Hub & Configurable Multi-Protocol Re-Publisher ([`bluenviron/mediamtx`](https://github.com/bluenviron/mediamtx))**
+   * **Single Upstream Pull → GPU AI + Re-Published Feeds:** `keystone-mediamtx.service` (`docker.io/bluenviron/mediamtx:1-ffmpeg`) pulls each paired UniFi Protect (`:7447` RTSP / `:7441` RTSPS) or ONVIF camera stream **once** and splits it with **zero CPU/GPU transcoding** to both **Keystone's NVIDIA NVDEC AI pipeline** (with automatic direct-to-Protect fail-safe fallback if MediaMTX is stopped) and **clean re-published video endpoints**.
+   * **Configurable in `:8090` Web UI (`Settings → Video Relay (MediaMTX)` & Camera Inspector):**
+     * **Local Multi-Protocol Endpoints:** Per-camera customizable path slugs (`rtsp://<appliance-ip>:8554/<slug>`, WebRTC/WHEP `:8889`, Low-Latency HLS `:8892`, RTMP `:1935`, SRT `:8890`) with 1-click **Live WebRTC Video Preview** right inside the Camera Inspector drawer and optional LAN reader username/password protection (never exposing Protect's internal `:7447` tokens).
+     * **Outbound Push Forwarding:** Global URL template (`rtsp://.../{stream}`, `rtmp://.../{slug}`, `srt://...`, `whip://...`) and per-camera custom outbound push destinations applied live with **`0s` AI downtime**.
+
 ---
 
 ## System Architecture
@@ -72,10 +78,13 @@ flowchart LR
             WH["keystone-whisper (speaches CUDA)<br/>Whisper Large-v3 1.55B FP16 (VRAM Resident)"]
         end
 
+        MTX["keystone-mediamtx (bluenviron/mediamtx)<br/>Single-Pull Zero-Copy Video Hub<br/>RTSP :8554 · WebRTC :8889 · LL-HLS :8892 · SRT :8890 + Outbound Push"]
         PG["keystone-postgres<br/>PostgreSQL + pgvector (:5432 TLS)"]
     end
 
     CAMS -->|"RTSP Restream"| UFP
+    UFP -->|"1 RTSP/RTSPS Pull / Camera"| MTX
+    MTX -->|"Loopback RTSP"| KS
     UFP <-->|"UCP4 mTLS (:8080 / :443 / WSS)"| KS
     UFP <-->|"Find Anything HNSW (:5432 TLS)"| PG
     KS -->|"Event Frame Captions"| OL
@@ -195,5 +204,6 @@ If you already have a Linux machine with Docker, `nvidia-container-toolkit` (CDI
   * [`snakers4/silero-vad`](https://github.com/snakers4/silero-vad) & Google `YAMNet`
   * [`SYSTRAN/faster-whisper`](https://github.com/SYSTRAN/faster-whisper) & [`speaches-ai/speaches`](https://github.com/speaches-ai/speaches) (`Kokoro-82M` TTS & CUDA Whisper server)
   * [`ollama/ollama`](https://github.com/ollama/ollama) & [`QwenLM/Qwen3.5`](https://github.com/QwenLM)
+  * [`bluenviron/mediamtx`](https://github.com/bluenviron/mediamtx) (Zero-copy multi-protocol RTSP / WebRTC / LL-HLS / RTMP / SRT video stream hub & forwarder)
 * **License:** Licensed under the **[Apache License, Version 2.0](./LICENSE)**.
 * **Disclaimer:** This project is unofficial and is **not** affiliated with, endorsed by, or sponsored by Ubiquiti Inc. "UniFi" and "UniFi Protect" are trademarks of Ubiquiti Inc. No proprietary Ubiquiti firmware, binaries, or model weights are included in this repository.

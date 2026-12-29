@@ -299,6 +299,27 @@ def sync_inprocess_aiport_ip(cur_env: dict[str, str], state_dir: Path, *, dry_ru
             pass
 
 
+def ensure_mediamtx_state(kdir: Path, *, dry_run: bool = False) -> None:
+    if dry_run:
+        return
+    for cand in (
+        Path(__file__).resolve().parent,
+        Path(__file__).resolve().parent.parent / "lib",
+        Path("/usr/local/lib/keystone-appliance"),
+        kdir / "scripts",
+    ):
+        if (cand / "mediamtx_hub_lib.py").is_file():
+            if str(cand) not in sys.path:
+                sys.path.insert(0, str(cand))
+            try:
+                import mediamtx_hub_lib as mtx_lib
+
+                mtx_lib.ensure_mediamtx_files(kdir)
+            except Exception:
+                pass
+            break
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Keystone Appliance GPU Topology & CDI Autoconfigurator")
     parser.add_argument("--keystone-dir", default="", help="Override /opt/keystone path")
@@ -311,6 +332,7 @@ def main() -> int:
     state_dir = kdir / "state"
     topo_json = state_dir / "gpu-topology.json"
 
+    ensure_mediamtx_state(kdir, dry_run=args.dry_run)
     refresh_cdi(dry_run=args.dry_run)
     gpus = query_installed_gpus()
     if not gpus:

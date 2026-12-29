@@ -1,0 +1,11 @@
+services:
+  mediamtx:
+    image: docker.io/bluenviron/mediamtx:${MEDIAMTX_IMAGE_TAG:-1-ffmpeg}
+    container_name: keystone-mediamtx
+    network_mode: host
+    restart: always
+    command: ["/etc/mediamtx/mediamtx.yml"]
+    volumes:
+      - ./state/mediamtx:/etc/mediamtx:ro
+    environment:
+      MTX_LOGLEVEL: ${MEDIAMTX_LOG_LEVEL:-info}

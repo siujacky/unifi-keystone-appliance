@@ -126,6 +126,8 @@ HOST_ENV_KEYS = (
     "KEYSTONE_AIPORT_DETECTOR_VARIANT",  # model choices follow the GPU of the unit
     "KEYSTONE_AIPORT_PACKAGE_QUANTIZATION",
     "KEYSTONE_EXTRA_AIPORT_URLS",
+    "MEDIAMTX_IMAGE_TAG",
+    "MEDIAMTX_LOG_LEVEL",
 )
 
 ARCHIVE_FORMAT = 2
@@ -3254,7 +3256,17 @@ def factory_reset_full_deployment(
                         gone = ["delete", *r[: r.index("comment")]]
                         if gone not in del_rules:
                             del_rules.append(gone)
-                for extra_rule in (["delete", "allow", "8088/tcp"], ["delete", "allow", "8090/tcp"]):
+                for extra_rule in (
+                    ["delete", "allow", "8088/tcp"],
+                    ["delete", "allow", "8090/tcp"],
+                    ["delete", "allow", "8554/tcp"],
+                    ["delete", "allow", "18000:18001/udp"],
+                    ["delete", "allow", "8889/tcp"],
+                    ["delete", "allow", "8189/udp"],
+                    ["delete", "allow", "8892/tcp"],
+                    ["delete", "allow", "1935/tcp"],
+                    ["delete", "allow", "8890/udp"],
+                ):
                     if extra_rule not in del_rules:
                         del_rules.append(extra_rule)
                 for rule in del_rules:

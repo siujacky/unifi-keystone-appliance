@@ -1033,7 +1033,7 @@ run_cmd install -d -m 0700 -o 10001 -g 10001 "${INSTALL_DIR}/state" "${INSTALL_D
 run_cmd install -d -m 0700 "${APPLIANCE_ETC}"
 run_cmd install -d -m 0755 /usr/local/lib/keystone-appliance /usr/local/bin
 
-for cf in docker-compose.yml docker-compose.cuda.yml docker-compose.whisper.yml docker-compose.ollama.yml docker-compose.aiport.yml config.default.yaml; do
+for cf in docker-compose.yml docker-compose.cuda.yml docker-compose.whisper.yml docker-compose.ollama.yml docker-compose.aiport.yml docker-compose.mediamtx.yml config.default.yaml; do
   run_cmd install -m 0644 -o root -g root "${FILES_DIR}/compose/${cf}" "${INSTALL_DIR}/${cf}"
 done
 
@@ -1062,6 +1062,8 @@ run_cmd install -m 0644 -o root -g root "${FILES_DIR}/lib/keystone_config_lib.py
 run_cmd install -m 0644 -o root -g root "${FILES_DIR}/lib/keystone_network_lib.py" /usr/local/lib/keystone-appliance/keystone_network_lib.py
 run_cmd install -m 0644 -o root -g root "${FILES_DIR}/lib/interview_report_lib.py" /usr/local/lib/keystone-appliance/interview_report_lib.py
 run_cmd install -m 0644 -o root -g root "${FILES_DIR}/lib/interview_report_lib.py" "${INSTALL_DIR}/scripts/interview_report_lib.py"
+run_cmd install -m 0644 -o root -g root "${FILES_DIR}/lib/mediamtx_hub_lib.py"     /usr/local/lib/keystone-appliance/mediamtx_hub_lib.py
+run_cmd install -m 0644 -o root -g root "${FILES_DIR}/lib/mediamtx_hub_lib.py"     "${INSTALL_DIR}/scripts/mediamtx_hub_lib.py"
 run_cmd install -m 0644 -o root -g root "${FILES_DIR}/lib/web_console_lib.py"      /usr/local/lib/keystone-appliance/web_console_lib.py
 run_cmd install -m 0644 -o root -g root "${FILES_DIR}/lib/web_console_lib.py"      "${INSTALL_DIR}/scripts/web_console_lib.py"
 run_cmd install -m 0755 -o root -g root "${FILES_DIR}/bin/gpu-autoconfig.py"       /usr/local/bin/keystone-gpu-autoconfig
@@ -1103,14 +1105,18 @@ if [ "$DRY_RUN" != "1" ]; then
     /usr/bin/python3 /usr/local/bin/keystone-config-ctl pin --set "$INITIAL_PIN"
   fi
   /usr/bin/python3 /usr/local/bin/keystone-gpu-autoconfig --keystone-dir "$INSTALL_DIR" || true
+  /usr/bin/python3 /usr/local/lib/keystone-appliance/mediamtx_hub_lib.py --keystone-dir "$INSTALL_DIR" ensure || true
+  sed "s#/opt/keystone#${INSTALL_DIR}#g" "${FILES_DIR}/systemd/keystone-mediamtx.service" > /etc/systemd/system/keystone-mediamtx.service
   sed "s#/opt/keystone#${INSTALL_DIR}#g" "${FILES_DIR}/systemd/keystone-interview.service" > /etc/systemd/system/keystone-interview.service
   systemctl daemon-reload
-  systemctl enable keystone-interview.service 2>/dev/null || true
+  systemctl enable keystone-mediamtx.service keystone-interview.service 2>/dev/null || true
+  systemctl restart keystone-mediamtx.service 2>/dev/null || warn "keystone-mediamtx.service did not start (see: journalctl -u keystone-mediamtx)"
   systemctl restart keystone-interview.service 2>/dev/null || warn "keystone-interview.service did not start (see: journalctl -u keystone-interview)"
 else
   printf '  [DRY-RUN] keystone-config-ctl %s\n' "${INIT_ARGS[*]}"
   [ -n "$INITIAL_PIN" ] && printf '  [DRY-RUN] Set initial tty1 Admin PIN\n'
   printf '  [DRY-RUN] keystone-gpu-autoconfig --keystone-dir %s\n' "$INSTALL_DIR"
+  printf '  [DRY-RUN] Install & enable keystone-mediamtx.service (MediaMTX Video Stream Hub)\n'
   printf '  [DRY-RUN] Install & enable keystone-interview.service (:8090 Interview Room Report Portal)\n'
 fi
 

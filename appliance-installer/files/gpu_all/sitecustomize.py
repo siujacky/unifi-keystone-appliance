@@ -32,6 +32,8 @@ LOG = logging.getLogger("keystone.gpu_all")
 _NVDEC_LOCK = threading.Lock()
 _NVDEC_FAILURE_TTL_S = 15.0
 _NVDEC_CACHE: dict[str, tuple[bool, float]] = {}
+_MTX_ROUTE_LOCK = threading.Lock()
+_MTX_ORIG_TO_LOCAL: dict[str, str] = {}
 
 
 def _cuda_enabled() -> bool:
@@ -758,10 +760,291 @@ def _register_interview_room_capture() -> None:
     app.KeystoneRuntime._interview_capture_patched = True
 
 
+def _register_mediamtx_stream_hub() -> None:
+    """Route camera video streams once through MediaMTX (`127.0.0.1:<rtsp_port>/<path>`) with direct fallback."""
+    try:
+        import asyncio
+        import contextlib
+        from keystone import aiport, app
+        import mediamtx_hub_lib as mtx_lib
+    except ImportError:
+        return
+    if getattr(app.KeystoneRuntime, "_mediamtx_hub_patched", False):
+        return
+
+    runtime_box: list[Any] = []
+    down_until_mono: list[float] = [0.0]
+    cam_telemetry: dict[str, dict[str, Any]] = {}
+    last_pushed_specs: dict[str, dict[str, Any]] = {}
+    runtime_meta: dict[str, Any] = {
+        "enabled": True,
+        "ingest_via_mediamtx": True,
+        "api_ready": False,
+    }
+
+    def _base_state_dir(fallback_port: Any = None) -> Path:
+        rt = runtime_box[0] if runtime_box else None
+        if rt is not None and getattr(rt, "config", None) is not None:
+            return Path(rt.config.state_dir)
+        if fallback_port is not None and getattr(fallback_port, "config", None) is not None:
+            p = Path(fallback_port.config.state_dir)
+            if p.name.startswith("aiport-") and p.parent.name == "state":
+                return p.parent
+            return p
+        return Path(os.environ.get("KEYSTONE_STATE_DIR", "/state"))
+
+    def _active_ports(extra_port: Any = None) -> list[Any]:
+        ports: list[Any] = []
+        rt = runtime_box[0] if runtime_box else None
+        if rt is not None:
+            if getattr(rt, "aiport", None) is not None:
+                ports.append(rt.aiport)
+            for ep in getattr(rt, "_extra_aiports", ()) or ():
+                if ep not in ports:
+                    ports.append(ep)
+        if extra_port is not None and extra_port not in ports:
+            ports.append(extra_port)
+        return ports
+
+    def _sync_mediamtx_paths(ports: list[Any], state_dir: Path) -> dict[str, str]:
+        cfg = mtx_lib.load_mediamtx_config(state_dir)
+        enabled = bool(cfg.get("enabled", True))
+        ingest = bool(cfg.get("ingest_via_mediamtx", True))
+
+        cam_entries: list[tuple[Any, Any, dict[str, Any]]] = []
+        seen_cids: set[str] = set()
+        for port in ports:
+            cams_dict = getattr(port, "_cameras", None) or {}
+            for cam in list(cams_dict.values()):
+                cid = mtx_lib.normalize_camera_id(str(getattr(cam, "device_id", "")))
+                if cid == "UNKNOWN" or cid in seen_cids:
+                    continue
+                seen_cids.add(cid)
+                try:
+                    cname = port._camera_name(cam.device_id) or cam.device_id
+                except Exception:
+                    cname = cam.device_id
+                s_url = str(getattr(cam, "stream_url", "") or "").strip()
+                cam_entries.append((
+                    port,
+                    cam,
+                    {
+                        "device_id": cid,
+                        "name": str(cname),
+                        "online": bool(s_url),
+                        "stream": s_url,
+                    },
+                ))
+
+        plan = mtx_lib.resolve_camera_plan(cfg, [ce[2] for ce in cam_entries])
+
+        if not enabled:
+            with _MTX_ROUTE_LOCK:
+                runtime_meta.update({"enabled": False, "ingest_via_mediamtx": ingest, "api_ready": False})
+                _MTX_ORIG_TO_LOCAL.clear()
+                cam_telemetry.clear()
+                for _, _, cdict in cam_entries:
+                    cid = cdict["device_id"]
+                    pinfo = plan.get(cid) or {}
+                    cam_telemetry[cid] = {
+                        "routed_via_mediamtx": False,
+                        "path_name": str(pinfo.get("path_name") or ""),
+                        "slug": str(pinfo.get("slug") or ""),
+                        "republish_enabled": bool(pinfo.get("republish_enabled", False)),
+                        "forward_active": False,
+                    }
+            return {}
+
+        client = mtx_lib.MediaMtxClient(
+            api_port=int(cfg["api_port"]),
+            rtsp_port=int(cfg["rtsp_port"]),
+            timeout=0.9,
+        )
+        if not client.tcp_ready():
+            down_until_mono[0] = time.monotonic() + 2.0
+            with _MTX_ROUTE_LOCK:
+                runtime_meta.update({"enabled": True, "ingest_via_mediamtx": ingest, "api_ready": False})
+                _MTX_ORIG_TO_LOCAL.clear()
+                for _, _, cdict in cam_entries:
+                    cid = cdict["device_id"]
+                    pinfo = plan.get(cid) or {}
+                    cam_telemetry[cid] = {
+                        "routed_via_mediamtx": False,
+                        "path_name": str(pinfo.get("path_name") or ""),
+                        "slug": str(pinfo.get("slug") or ""),
+                        "republish_enabled": bool(pinfo.get("republish_enabled", False)),
+                        "forward_active": bool(pinfo.get("forward_dest")),
+                    }
+            return {}
+
+        existing_map = client.list_config_paths()
+        if existing_map is None:
+            down_until_mono[0] = time.monotonic() + 2.0
+            with _MTX_ROUTE_LOCK:
+                runtime_meta.update({"enabled": True, "ingest_via_mediamtx": ingest, "api_ready": False})
+                _MTX_ORIG_TO_LOCAL.clear()
+            return {}
+
+        down_until_mono[0] = 0.0
+        desired_paths: set[str] = set()
+        desired_relay_urls: dict[str, str] = {}
+        new_orig_to_local: dict[str, str] = {}
+        new_telemetry: dict[str, dict[str, Any]] = {}
+
+        for port, cam, cdict in cam_entries:
+            cid = cdict["device_id"]
+            s_url = cdict["stream"]
+            pinfo = plan.get(cid)
+            if pinfo is None:
+                continue
+            pname = pinfo["path_name"]
+            want_on_mtx = bool(s_url) and (ingest or pinfo["republish_enabled"] or bool(pinfo["forward_dest"]))
+            routed = False
+            if want_on_mtx:
+                desired_paths.add(pname)
+                spec = client.build_path_spec(
+                    source_url=s_url,
+                    source_fingerprint=str(getattr(port, "expected_fingerprint", "") or ""),
+                    forward_dest=pinfo["forward_dest"],
+                    forward_fingerprint=pinfo["forward_fingerprint"],
+                )
+                force_cred_patch = (
+                    pname in existing_map
+                    and pname in last_pushed_specs
+                    and last_pushed_specs.get(pname) != spec
+                )
+                if force_cred_patch:
+                    ok = client.upsert_path(pname, spec, existing_map={pname: {}})
+                else:
+                    ok = client.upsert_path(pname, spec, existing_map=existing_map)
+                if ok:
+                    last_pushed_specs[pname] = copy.deepcopy(spec)
+                if ok and ingest:
+                    local_rtsp = f"rtsp://127.0.0.1:{int(cfg['rtsp_port'])}/{pname}"
+                    desired_relay_urls[cid] = local_rtsp
+                    new_orig_to_local[s_url] = local_rtsp
+                    routed = True
+            new_telemetry[cid] = {
+                "routed_via_mediamtx": routed,
+                "path_name": pname,
+                "slug": pinfo["slug"],
+                "republish_enabled": bool(pinfo["republish_enabled"]),
+                "forward_active": bool(pinfo["forward_dest"]),
+            }
+
+        for old_name, old_spec in list(existing_map.items()):
+            if old_name in mtx_lib.RESERVED_MTX_PATHS or old_name in desired_paths:
+                continue
+            old_src = str((old_spec or {}).get("source") or "").lower()
+            if old_src.startswith(("rtsp://", "rtsps://")) or old_name.startswith("_ks_"):
+                client.delete_path(old_name)
+                last_pushed_specs.pop(old_name, None)
+
+        with _MTX_ROUTE_LOCK:
+            runtime_meta.update({"enabled": True, "ingest_via_mediamtx": ingest, "api_ready": True})
+            _MTX_ORIG_TO_LOCAL.clear()
+            _MTX_ORIG_TO_LOCAL.update(new_orig_to_local)
+            cam_telemetry.clear()
+            cam_telemetry.update(new_telemetry)
+
+        return desired_relay_urls
+
+    orig_create_relay = aiport.AiPortService._create_camera_relay
+
+    def _mediamtx_create_camera_relay(self: Any, cam: Any) -> Any:
+        relay = orig_create_relay(self, cam)
+        orig_url = str(getattr(cam, "stream_url", "") or "").strip()
+        if not orig_url or time.monotonic() < down_until_mono[0]:
+            return relay
+        try:
+            cid = mtx_lib.normalize_camera_id(str(getattr(cam, "device_id", "")))
+            desired = _sync_mediamtx_paths(_active_ports(self), _base_state_dir(self))
+            local_url = desired.get(cid)
+            if local_url:
+                relay.rtsp_url = local_url
+        except Exception as exc:
+            LOG.debug("MediaMTX relay setup fell back to direct stream for %s: %s", getattr(cam, "device_id", "?"), exc)
+        return relay
+
+    aiport.AiPortService._create_camera_relay = _mediamtx_create_camera_relay
+
+    async def _mediamtx_reconcile_loop(rt: Any) -> None:
+        while True:
+            await asyncio.sleep(5.0)
+            try:
+                ports = _active_ports()
+                if not ports:
+                    continue
+                sdir = _base_state_dir()
+                loop = asyncio.get_running_loop()
+                desired = await loop.run_in_executor(None, _sync_mediamtx_paths, ports, sdir)
+                for port in ports:
+                    cams_dict = getattr(port, "_cameras", None) or {}
+                    for cam in list(cams_dict.values()):
+                        orig_url = str(getattr(cam, "stream_url", "") or "").strip()
+                        if not orig_url:
+                            continue
+                        cid = mtx_lib.normalize_camera_id(str(getattr(cam, "device_id", "")))
+                        want_url = desired.get(cid) or orig_url
+                        relay = getattr(cam, "relay", None)
+                        if relay is not None and getattr(relay, "rtsp_url", orig_url) != want_url:
+                            mode_label = "MediaMTX hub" if want_url != orig_url else "direct upstream fallback"
+                            LOG.info("Switching camera %s relay input to %s", cid, mode_label)
+                            relay.rtsp_url = want_url
+                            proc = getattr(relay, "_proc", None)
+                            if proc is not None and proc.returncode is None and not getattr(relay, "_stopped", False):
+                                with contextlib.suppress(ProcessLookupError):
+                                    proc.terminate()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                LOG.debug("MediaMTX background reconcile error: %s", exc)
+
+    prev_start = app.KeystoneRuntime.start
+    prev_stop = app.KeystoneRuntime.stop
+    prev_status = app.KeystoneRuntime.get_status
+
+    async def _mediamtx_runtime_start(self: Any) -> None:
+        runtime_box.clear()
+        runtime_box.append(self)
+        await prev_start(self)
+        self._mediamtx_reconcile_task = asyncio.create_task(_mediamtx_reconcile_loop(self))
+
+    async def _mediamtx_runtime_stop(self: Any) -> None:
+        task = getattr(self, "_mediamtx_reconcile_task", None)
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+            self._mediamtx_reconcile_task = None
+        runtime_box.clear()
+        await prev_stop(self)
+
+    def _mediamtx_get_status(self: Any) -> dict[str, Any]:
+        st = prev_status(self)
+        with _MTX_ROUTE_LOCK:
+            cams_snap = {k: dict(v) for k, v in cam_telemetry.items()}
+            meta_snap = dict(runtime_meta)
+        st["mediamtx"] = {
+            "enabled": bool(meta_snap.get("enabled", True)),
+            "ingestViaMediamtx": bool(meta_snap.get("ingest_via_mediamtx", True)),
+            "apiReady": bool(meta_snap.get("api_ready", False)),
+            "routedCount": sum(1 for v in cams_snap.values() if v.get("routed_via_mediamtx")),
+            "cameras": cams_snap,
+        }
+        return st
+
+    app.KeystoneRuntime.start = _mediamtx_runtime_start
+    app.KeystoneRuntime.stop = _mediamtx_runtime_stop
+    app.KeystoneRuntime.get_status = _mediamtx_get_status
+    app.KeystoneRuntime._mediamtx_hub_patched = True
+
+
 def _apply_gpu_patches() -> None:
     _register_flagship_models()
     _register_inprocess_multi_aiports()
     _register_interview_room_capture()
+    _register_mediamtx_stream_hub()
     if not _cuda_enabled():
         return
 
@@ -820,6 +1103,13 @@ def _apply_gpu_patches() -> None:
         def _patched_build_analyzer_ffmpeg_args(
             *, hwaccel_backend: str | None = None, **kwargs: Any
         ) -> list[str]:
+            if not kwargs.get("stdin_flv") and isinstance(kwargs.get("stream_url"), str):
+                s_in = kwargs["stream_url"]
+                if s_in and s_in != "pipe:0":
+                    with _MTX_ROUTE_LOCK:
+                        mapped = _MTX_ORIG_TO_LOCAL.get(s_in)
+                    if mapped:
+                        kwargs["stream_url"] = mapped
             if hwaccel_backend == "cuda":
                 args = list(orig_build_args(hwaccel_backend=None, **kwargs))
                 try:

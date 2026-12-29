@@ -43,6 +43,7 @@ for _cand in (
 
 import keystone_config_lib as cfg_lib  # noqa: E402
 import keystone_network_lib as netlib  # noqa: E402
+import mediamtx_hub_lib as mtx_lib  # noqa: E402
 
 KEYSTONE_STATUS_URL = "http://127.0.0.1:8088/api/status"
 OLLAMA_TAGS_URL = "http://127.0.0.1:11434/api/tags"
@@ -1047,6 +1048,21 @@ class WebConsoleBackend:
 
         _, _, route_ip = cfg_lib.detect_default_route()
         adv_ip = (ks or {}).get("advertiseIp") or env.get("KEYSTONE_DEVICE_ADVERTISE_IP") or route_ip or "unconfigured"
+        mtx_summary = mtx_lib.build_mediamtx_status_summary(
+            self.paths.keystone_dir,
+            cameras=cameras,
+            advertise_ip=str(adv_ip),
+            ks_mediamtx_info=(ks or {}).get("mediamtx"),
+            include_admin_fields=False,
+        )
+        mtx_by_cid = {
+            str(item.get("camera_id") or ""): item
+            for item in (mtx_summary.get("cameras") or [])
+            if isinstance(item, dict) and item.get("camera_id")
+        }
+        for cam_obj in cameras:
+            cid_norm = mtx_lib.normalize_camera_id(str(cam_obj.get("device_id") or ""))
+            cam_obj["mediamtx"] = mtx_by_cid.get(cid_norm)
         ctrl = (ks or {}).get("control") or {}
         aip = (ks or {}).get("aiport") or {}
         sdb = (ks or {}).get("searchDb") or {}
@@ -1193,7 +1209,9 @@ class WebConsoleBackend:
                 "postgres": pg_up,
                 "whisper": whisper_up,
                 "ollama": ollama_tags is not None,
+                "mediamtx": bool(mtx_summary.get("healthy")) if mtx_summary.get("enabled") else False,
             },
+            "mediamtx": mtx_summary,
             "protect": {
                 "console_name": plain_text(str(ctrl.get("consoleName") or "Protect").strip()) or "Protect",
                 "protect_version": plain_text(str(ctrl.get("protectVersion") or "?"))[:16],
@@ -1515,6 +1533,14 @@ class WebConsoleBackend:
         if autoconf.is_file():
             log("Running keystone-gpu-autoconfig (CDI & GPU topology)...")
             self.run_cmd([sys.executable, str(autoconf), "--keystone-dir", kdir], timeout=30, on_line=log)
+
+        if (self.paths.keystone_dir / "docker-compose.mediamtx.yml").is_file():
+            mtx_ctl = Path("/usr/local/lib/keystone-appliance/mediamtx_hub_lib.py")
+            if not mtx_ctl.is_file():
+                mtx_ctl = Path(__file__).resolve().parent / "mediamtx_hub_lib.py"
+            if mtx_ctl.is_file():
+                log("Ensuring MediaMTX Video Stream Hub matches configuration...")
+                self.run_cmd([sys.executable, str(mtx_ctl), "--keystone-dir", kdir, "sync-service"], timeout=60, on_line=log)
 
         log("Ensuring PostgreSQL pgvector database is online...")
         self.run_cmd([*self.compose_argv(), "up", "-d", "postgres"], timeout=120, on_line=log)
@@ -1883,6 +1909,7 @@ class WebConsoleBackend:
         n = max(20, min(300, int(lines)))
         containers = {
             "keystone": ("Keystone Container Logs", "keystone"),
+            "mediamtx": ("MediaMTX Video Stream Hub Container Logs", "keystone-mediamtx"),
             "whisper": ("Whisper CUDA STT Container Logs", "keystone-whisper"),
             "ollama": ("Ollama Vision-LLM Container Logs", "keystone-ollama"),
             "postgres": ("PostgreSQL pgvector Container Logs", "keystone-postgres"),
@@ -1906,7 +1933,14 @@ class WebConsoleBackend:
 
         if source == "service":
             res = self.run_cmd(
-                ["/usr/bin/journalctl", "-u", "keystone.service", "-u", "keystone-interview.service", "--no-pager", "-n", str(n)],
+                [
+                    "/usr/bin/journalctl",
+                    "-u", "keystone.service",
+                    "-u", "keystone-mediamtx.service",
+                    "-u", "keystone-interview.service",
+                    "--no-pager",
+                    "-n", str(n),
+                ],
                 timeout=10,
             )
             raw = ((res.stdout or "") + "\n" + (res.stderr or "")).strip().splitlines()
@@ -1934,6 +1968,132 @@ class WebConsoleBackend:
             "ucp4_7442": bool(res.get("ucp4_7442")),
             "fingerprint": plain_text(res.get("fingerprint") or ""),
             "summary": plain_text(res.get("summary") or ""),
+        }
+
+    def get_mediamtx_state(
+        self,
+        *,
+        include_admin_fields: bool = True,
+        fallback_rooms: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        try:
+            env = cfg_lib.read_env_map(self.paths.env_path)
+        except Exception:
+            env = {}
+        ks = fetch_json(KEYSTONE_STATUS_URL, timeout=0.55)
+        extra_urls = read_extra_aiport_urls(self.paths.keystone_dir)
+        if ks and extra_urls:
+            ks = merge_extra_aiports(ks, [fetch_json(u, timeout=0.4) for u in extra_urls])
+        cameras = collect_cameras_structured(ks)
+        seen_cids = {mtx_lib.normalize_camera_id(str(c.get("device_id") or "")) for c in cameras}
+        for rm in fallback_rooms or []:
+            rcid = mtx_lib.normalize_camera_id(str(rm.get("camera_id") or ""))
+            if rcid != "UNKNOWN" and rcid not in seen_cids:
+                seen_cids.add(rcid)
+                cameras.append({
+                    "device_id": rcid,
+                    "name": plain_text(rm.get("room_name") or rcid),
+                    "online": False,
+                    "stream": "",
+                })
+        _, _, route_ip = cfg_lib.detect_default_route()
+        adv_ip = (ks or {}).get("advertiseIp") or env.get("KEYSTONE_DEVICE_ADVERTISE_IP") or route_ip or "127.0.0.1"
+        return mtx_lib.build_mediamtx_status_summary(
+            self.paths.keystone_dir,
+            cameras=cameras,
+            advertise_ip=str(adv_ip),
+            ks_mediamtx_info=(ks or {}).get("mediamtx"),
+            include_admin_fields=include_admin_fields,
+        )
+
+    def save_mediamtx_state(
+        self,
+        payload: dict[str, Any],
+        *,
+        fallback_rooms: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        try:
+            env = cfg_lib.read_env_map(self.paths.env_path)
+        except Exception:
+            env = {}
+        _, _, route_ip = cfg_lib.detect_default_route()
+        local_hosts = {
+            h for h in (
+                env.get("KEYSTONE_DEVICE_ADVERTISE_IP", ""),
+                env.get("KEYSTONE_AIPORT_IP", ""),
+                route_ip or "",
+                socket.gethostname(),
+            )
+            if h
+        }
+        prev_cfg = mtx_lib.load_mediamtx_config(self.paths.keystone_dir)
+        new_cfg, needs_restart = mtx_lib.save_mediamtx_config(
+            self.paths.keystone_dir,
+            payload,
+            local_hosts=local_hosts,
+        )
+
+        mtx_ctl = Path("/usr/local/lib/keystone-appliance/mediamtx_hub_lib.py")
+        if not mtx_ctl.is_file():
+            mtx_ctl = Path(__file__).resolve().parent / "mediamtx_hub_lib.py"
+
+        ufw_note = "ufw skipped"
+        if self._cmd_runner is None and os.geteuid() == 0:
+            ufw_note = mtx_lib.sync_mediamtx_ufw(self.paths.keystone_dir, prev_cfg=prev_cfg)
+        elif mtx_ctl.is_file():
+            fw_res = self.run_cmd([sys.executable, str(mtx_ctl), "--keystone-dir", str(self.paths.keystone_dir), "sync-firewall"], timeout=25)
+            ufw_note = self._last_line(fw_res, "ufw synced")
+
+        client = mtx_lib.MediaMtxClient(api_port=int(new_cfg["api_port"]), rtsp_port=int(new_cfg["rtsp_port"]), timeout=0.8)
+        svc_action = "hot_reconciled"
+        if (self.paths.keystone_dir / "docker-compose.mediamtx.yml").is_file() and (
+            needs_restart or (new_cfg["enabled"] and not client.tcp_ready()) or (not new_cfg["enabled"])
+        ):
+            svc_argv = [
+                sys.executable,
+                str(mtx_ctl),
+                "--keystone-dir",
+                str(self.paths.keystone_dir),
+                "sync-service",
+                *(["--force-recreate"] if needs_restart else []),
+            ]
+            sres = self.run_cmd(svc_argv, timeout=90)
+            svc_action = "recreated" if needs_restart else ("stopped" if not new_cfg["enabled"] else "started")
+            if sres.returncode != 0 and self._cmd_runner is None:
+                raise ValueError(f"MediaMTX container update failed: {self._last_line(sres, 'docker compose failed')}")
+
+        ks = fetch_json(KEYSTONE_STATUS_URL, timeout=0.55)
+        cameras = collect_cameras_structured(ks)
+        seen_cids = {mtx_lib.normalize_camera_id(str(c.get("device_id") or "")) for c in cameras}
+        for rm in fallback_rooms or []:
+            rcid = mtx_lib.normalize_camera_id(str(rm.get("camera_id") or ""))
+            if rcid != "UNKNOWN" and rcid not in seen_cids:
+                seen_cids.add(rcid)
+                cameras.append({"device_id": rcid, "name": plain_text(rm.get("room_name") or rcid), "online": False, "stream": ""})
+
+        reconciled = mtx_lib.hot_reconcile_mediamtx_from_existing(
+            self.paths.keystone_dir,
+            cameras=cameras,
+            prev_cfg=prev_cfg,
+        )
+        updated_state = self.get_mediamtx_state(include_admin_fields=True, fallback_rooms=fallback_rooms)
+        msg = (
+            "MediaMTX Video Stream Hub disabled."
+            if not new_cfg["enabled"]
+            else (
+                "Saved & restarted MediaMTX listener ports/authentication (0s GPU AI downtime)."
+                if needs_restart
+                else "Saved & hot-updated MediaMTX video stream endpoints live (0s downtime)."
+            )
+        )
+        return {
+            "ok": True,
+            "restarted": bool(needs_restart),
+            "service_action": svc_action,
+            "firewall": ufw_note,
+            "reconciled": reconciled,
+            "message": msg,
+            "mediamtx": updated_state,
         }
 
     def set_or_clear_tty1_pin(self, action: str, pin: str = "") -> dict[str, Any]:
@@ -2832,9 +2992,63 @@ window.KSConsole = (function() {
   }
 
   function closeDrawer() {
+    if (drawerBody) {
+      drawerBody.querySelectorAll("iframe").forEach(f => {
+        try { f.src = "about:blank"; f.remove(); } catch (_e) {}
+      });
+    }
     if (drawerWrap) drawerWrap.classList.remove("open");
     restoreFocus(prevFocusDrawer);
     prevFocusDrawer = null;
+  }
+
+  function copyTextToClipboard(txt, btn) {
+    if (!txt) return;
+    const flashCopied = () => {
+      if (!btn) return;
+      const prev = btn.dataset.origLabel || btn.textContent;
+      btn.dataset.origLabel = prev;
+      btn.textContent = "Copied ✓";
+      setTimeout(() => { btn.textContent = prev; }, 1300);
+    };
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(txt).then(flashCopied).catch(() => {});
+      return;
+    }
+    const ta = document.createElement("textarea");
+    ta.value = txt;
+    ta.setAttribute("readonly", "readonly");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand("copy"); flashCopied(); } catch (_e) {}
+    document.body.removeChild(ta);
+  }
+
+  function resolveBrowserStreamUrls(rawUrls) {
+    const out = {};
+    const bHost = (window.location.hostname || "").trim();
+    const useBrowserHost = Boolean(bHost && bHost !== "127.0.0.1" && bHost !== "localhost" && bHost !== "::1");
+    for (const [k, u] of Object.entries(rawUrls || {})) {
+      if (!u) continue;
+      let s = String(u);
+      if (useBrowserHost && s.includes("://127.0.0.1:")) {
+        const fmtHost = bHost.includes(":") && !bHost.startsWith("[") ? ("[" + bHost + "]") : bHost;
+        s = s.replace("://127.0.0.1:", "://" + fmtHost + ":");
+      }
+      out[k] = s;
+    }
+    if (out.webrtc && bHost) {
+      try {
+        const parsed = new URL(out.webrtc);
+        parsed.hostname = bHost;
+        out.webrtc_browser = parsed.toString();
+      } catch (_e) {
+        out.webrtc_browser = out.webrtc;
+      }
+    }
+    return out;
   }
 
   function closeSearch() {
@@ -3363,8 +3577,8 @@ window.KSConsole = (function() {
     document.getElementById("dr-shutdown-btn").onclick = () => { closeDrawer(); triggerShutdown(); };
   }
 
-  // Docked Slide-Over Camera Inspector Sheet (Overview -> Timeline Bridge)
-  async function openCameraInspector(cam, videoDecodeMode) {
+  // Docked Slide-Over Camera Inspector Sheet (Overview -> Timeline Bridge + MediaMTX Live WebRTC & Re-Publish)
+  async function openCameraInspector(cam, videoDecodeMode, mtxSummary) {
     if (!drawerWrap || !cam) return;
     prevFocusDrawer = document.activeElement;
     const cid = cam.device_id || cam.camera_id || cam.name;
@@ -3379,6 +3593,73 @@ window.KSConsole = (function() {
       ? '<span class="badge ok"><span class="sdot ok"></span>Streaming · ' + Number(cam.lag_ms || 0) + ' ms</span>'
       : '<span class="badge warn"><span class="sdot warn"></span>Waiting for video</span>';
     const caps = (cam.features || []).map(f => '<span class="tag ' + (f === "AU" ? "speech" : "on") + '">' + esc(formatCapLabel(f)) + '</span>').join("") || '<span class="muted">Standard</span>';
+
+    const mtx = mtxSummary || {};
+    const camMtx = cam.mediamtx || {};
+    const urls = resolveBrowserStreamUrls(camMtx.urls || {});
+    const mtxOn = mtx.enabled !== false && Boolean(camMtx.slug);
+    const canPreview = Boolean(mtxOn && camMtx.republish_enabled && (mtx.webrtc_preview_enabled !== false) && urls.webrtc_browser && !mtx.auth_required);
+
+    let mtxCardHtml = "";
+    if (camMtx && camMtx.slug) {
+      const mtxBadge = !mtxOn
+        ? '<span class="badge muted">Relay Disabled</span>'
+        : (camMtx.republish_enabled
+            ? '<span class="badge ' + (camMtx.mtx_ready ? 'ok' : 'info') + '">/' + esc(camMtx.slug) + (camMtx.external_readers ? (' · ' + camMtx.external_readers + ' viewer' + (camMtx.external_readers > 1 ? 's' : '')) : '') + '</span>'
+            : '<span class="badge muted">GPU Internal Only</span>');
+      const copyPills = [];
+      for (const [k, lbl] of [["rtsp", "RTSP"], ["webrtc", "WebRTC"], ["hls", "LL-HLS"], ["srt", "SRT"], ["rtmp", "RTMP"]]) {
+        if (urls[k]) {
+          copyPills.push('<button type="button" class="btn sec sm" data-copy-url="' + esc(urls[k]) + '">Copy ' + lbl + '</button>');
+        }
+      }
+      const fwdHtml = camMtx.forward_active
+        ? '<div class="muted" style="margin-top:6px">Outbound Push: <code>' + esc(camMtx.forward_dest_redacted || "active") + '</code></div>'
+        : '';
+      const tracksHtml = (camMtx.tracks && camMtx.tracks.length)
+        ? '<span class="muted num">Tracks: ' + esc(camMtx.tracks.join(" + ")) + '</span>'
+        : '<span class="muted">' + (camMtx.routed_via_mediamtx ? 'Single-pull MediaMTX → GPU NVDEC' : 'Direct upstream feed') + '</span>';
+
+      const adminQuickEdit = ROLE === "admin"
+        ? '<details style="margin-top:10px;border-top:1px solid var(--line);padding-top:8px">' +
+            '<summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--accent)">Configure Stream Endpoint &amp; Outbound Push</summary>' +
+            '<div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">' +
+              '<label style="display:flex;align-items:center;gap:8px;font-size:12.5px;font-weight:600;cursor:pointer">' +
+                '<input type="checkbox" id="insp-mtx-repub"' + (camMtx.republish_enabled ? ' checked' : '') + '/> Re-publish camera feed on LAN (RTSP / WebRTC / HLS / SRT)</label>' +
+              '<div class="row" style="gap:6px">' +
+                '<div class="field" style="min-width:130px"><label>Stream Path Slug</label><input type="text" id="insp-mtx-slug" value="' + esc(camMtx.slug || "") + '" placeholder="e.g. front-lobby"/></div>' +
+                '<div class="field" style="flex:2;min-width:180px"><label>Outbound Push Endpoint (Optional)</label><input type="text" id="insp-mtx-push" value="" placeholder="rtsp://192.168.1.50:8554/' + esc(camMtx.slug || "stream") + '"/></div>' +
+              '</div>' +
+              '<div class="row" style="justify-content:space-between;align-items:center">' +
+                '<a href="/config?tab=mediamtx" style="font-size:12px;font-weight:600;color:var(--accent);text-decoration:none">All Video Relay Settings →</a>' +
+                '<button type="button" class="btn sm" id="insp-mtx-save">Apply Live</button>' +
+              '</div>' +
+              '<div id="insp-mtx-msg" class="help-hint"></div>' +
+            '</div>' +
+          '</details>'
+        : '';
+
+      mtxCardHtml =
+        '<div class="card subtle" style="margin:0;padding:12px 14px">' +
+          '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">' +
+            '<h3 style="margin:0">Video Stream Relay (MediaMTX)</h3>' +
+            mtxBadge +
+          '</div>' +
+          '<div style="margin-bottom:8px">' + tracksHtml + '</div>' +
+          (canPreview
+            ? '<div style="margin-bottom:8px;display:flex;gap:6px;flex-wrap:wrap">' +
+                '<button type="button" class="btn sm" id="insp-webrtc-toggle">Watch Live WebRTC Stream</button>' +
+                '<a class="btn sec sm" target="_blank" rel="noopener" href="' + esc(urls.webrtc_browser) + '">Open Player ↗</a>' +
+              '</div>' +
+              '<div id="insp-webrtc-box" style="display:none;margin-bottom:8px;aspect-ratio:16/9;background:#0b0e14;border-radius:10px;overflow:hidden;border:1px solid var(--line-strong)"></div>'
+            : (mtx.auth_required && urls.webrtc_browser
+                ? '<div style="margin-bottom:8px"><a class="btn sec sm" target="_blank" rel="noopener" href="' + esc(urls.webrtc_browser) + '">Open Auth-Protected WebRTC Stream ↗</a></div>'
+                : '')) +
+          (copyPills.length ? '<div style="display:flex;gap:6px;flex-wrap:wrap">' + copyPills.join("") + '</div>' : '') +
+          fwdHtml +
+          adminQuickEdit +
+        '</div>';
+    }
 
     const renameCardHtml = ROLE === "admin"
       ? '<div class="card subtle" style="margin:0;padding:12px 14px">' +
@@ -3402,6 +3683,7 @@ window.KSConsole = (function() {
           '<div style="font-size:11.5px;color:#969dab;margin-top:2px">Video recordings stay on your UniFi Protect NVR · Device <code>' + esc(cid) + '</code></div>' +
         '</div>' +
       '</div>' +
+      mtxCardHtml +
       '<div class="card subtle" style="margin:0;padding:12px 14px">' +
         '<div style="margin-bottom:6px">' + caps + '</div>' +
         '<div class="muted num">Frames analyzed: ' + Number(cam.analyzed || 0).toLocaleString() + ' · Smart events: ' + Number(cam.events || 0).toLocaleString() + '</div>' +
@@ -3414,8 +3696,63 @@ window.KSConsole = (function() {
       '</div>' +
       renameCardHtml +
       '<div id="insp-activity-box" class="card subtle" style="margin:0;padding:12px 14px"><div class="muted">Loading today\'s conversations &amp; room activity...</div></div>';
+    linkFieldLabels(drawerBody);
     drawerWrap.classList.add("open");
     setTimeout(() => { const tlBtn = document.getElementById("insp-open-tl"); if (tlBtn) tlBtn.focus(); }, 30);
+
+    drawerBody.querySelectorAll("[data-copy-url]").forEach(btn => {
+      btn.onclick = () => copyTextToClipboard(btn.getAttribute("data-copy-url"), btn);
+    });
+
+    const webrtcBtn = document.getElementById("insp-webrtc-toggle");
+    const webrtcBox = document.getElementById("insp-webrtc-box");
+    if (webrtcBtn && webrtcBox && urls.webrtc_browser) {
+      webrtcBtn.onclick = () => {
+        const openNow = webrtcBox.style.display === "none";
+        if (openNow) {
+          webrtcBox.style.display = "block";
+          webrtcBox.innerHTML = '<iframe src="' + esc(urls.webrtc_browser) + '" title="Live WebRTC Stream" allow="autoplay; fullscreen" style="width:100%;height:100%;border:0;display:block"></iframe>';
+          webrtcBtn.textContent = "Stop Live Preview";
+        } else {
+          webrtcBox.querySelectorAll("iframe").forEach(f => { f.src = "about:blank"; f.remove(); });
+          webrtcBox.style.display = "none";
+          webrtcBtn.textContent = "Watch Live WebRTC Stream";
+        }
+      };
+    }
+
+    if (ROLE === "admin" && document.getElementById("insp-mtx-save")) {
+      apiJson("/api/mediamtx/state").then(r => {
+        if (!r.ok || !r.data || !r.data.mediamtx) return;
+        const hit = (r.data.mediamtx.cameras || []).find(x => x.camera_id === (camMtx.camera_id || String(cid).toUpperCase()));
+        const pushEl = document.getElementById("insp-mtx-push");
+        if (hit && pushEl && hit.push_url) pushEl.value = hit.push_url;
+      }).catch(() => {});
+
+      document.getElementById("insp-mtx-save").onclick = async () => {
+        const msgBox = document.getElementById("insp-mtx-msg");
+        msgBox.textContent = "Applying live stream endpoint...";
+        const camUpdate = {
+          camera_id: camMtx.camera_id || cid,
+          republish_enabled: document.getElementById("insp-mtx-repub").checked,
+          slug: document.getElementById("insp-mtx-slug").value.trim(),
+          push_url: document.getElementById("insp-mtx-push").value.trim()
+        };
+        const r = await apiJson("/api/mediamtx/save", { method: "POST", json: { cameras: [camUpdate] } });
+        if (!r.ok) {
+          msgBox.textContent = r.data.error || "Could not update endpoint.";
+          return;
+        }
+        const newMtx = r.data.mediamtx || mtx;
+        const updatedCamMtx = (newMtx.cameras || []).find(x => x.camera_id === (camMtx.camera_id || String(cid).toUpperCase()));
+        if (updatedCamMtx) {
+          const refreshedCam = Object.assign({}, cam, { mediamtx: updatedCamMtx });
+          openCameraInspector(refreshedCam, videoDecodeMode, newMtx);
+        } else {
+          msgBox.textContent = r.data.message || "Updated live.";
+        }
+      };
+    }
 
     const saveBtn = document.getElementById("insp-room-save");
     if (saveBtn) {
@@ -3587,6 +3924,8 @@ window.KSConsole = (function() {
     esc: esc,
     formatStreamLabel: formatStreamLabel,
     formatCapLabel: formatCapLabel,
+    copyTextToClipboard: copyTextToClipboard,
+    resolveBrowserStreamUrls: resolveBrowserStreamUrls,
     ringSvg: ringSvg,
     buildHardwareCardsHtml: buildHardwareCardsHtml,
     apiJson: apiJson,
@@ -3692,7 +4031,7 @@ _OVERVIEW_JS = r"""
       return a.index - b.index;
     });
 
-    const nextSig = camFilter + "|" + q + "|" + JSON.stringify(filtered.map(c => [c.device_id, c.name, c.port_index, c.stream, c.features, c.events, c.online, c.lag_ms]));
+    const nextSig = camFilter + "|" + q + "|" + JSON.stringify(filtered.map(c => [c.device_id, c.name, c.port_index, c.stream, c.features, c.events, c.online, c.lag_ms, c.mediamtx && c.mediamtx.slug, c.mediamtx && c.mediamtx.republish_enabled, c.mediamtx && c.mediamtx.forward_active]));
     if (!force && nextSig === sigCams) return;
     sigCams = nextSig;
 
@@ -3705,10 +4044,16 @@ _OVERVIEW_JS = r"""
       tbody.innerHTML = '<tr><td colspan="7" class="muted">No cameras match the active filter.</td></tr>';
       return;
     }
+    const mtxGlobalOn = !(d && d.mediamtx && d.mediamtx.enabled === false);
     tbody.innerHTML = filtered.map((c, idx) => {
-      const caps = (c.features || []).map(f =>
+      const cm = c.mediamtx || {};
+      const mtxPills = (mtxGlobalOn && cm.slug && cm.republish_enabled)
+        ? (' <span class="tag on" title="Re-published via MediaMTX">/' + esc(cm.slug) + '</span>' +
+           (cm.forward_active ? '<span class="tag party" title="Outbound push active">Push</span>' : ''))
+        : '';
+      const caps = ((c.features || []).map(f =>
         '<span class="tag ' + (f === "AU" ? "speech" : "on") + '">' + esc(KSConsole.formatCapLabel(f)) + '</span>'
-      ).join("") || '<span class="muted">—</span>';
+      ).join("") || '<span class="muted">—</span>') + mtxPills;
       const stHtml = c.online
         ? '<span class="badge ' + (c.lag_ms > 500 ? 'warn' : 'ok') + '"><span class="sdot ' + (c.lag_ms > 500 ? 'warn' : 'ok') + '"></span>' + Number(c.lag_ms) + ' ms</span>'
         : '<span class="badge warn"><span class="sdot warn"></span>No Signal</span>';
@@ -3727,7 +4072,7 @@ _OVERVIEW_JS = r"""
       const activate = () => {
         const chosen = filtered[Number(row.dataset.camIdx)];
         const decMode = (d && d.totals && d.totals.video_decode) || "GPU NVDEC";
-        if (chosen) KSConsole.openCameraInspector(chosen, decMode);
+        if (chosen) KSConsole.openCameraInspector(chosen, decMode, d && d.mediamtx);
       };
       row.onclick = activate;
       row.onkeydown = ev => {
@@ -3855,6 +4200,18 @@ _OVERVIEW_JS = r"""
         ).join("")
       : '<button type="button" class="topo-node" data-topo="gpu"><div class="topo-node-head"><span>GPU Runtime</span><span class="sdot warn"></span></div><div class="topo-node-sub">' + esc(d.driver_badge) + '</div></button>';
 
+    const mtx = d.mediamtx || {};
+    const mtxCounts = mtx.counts || {};
+    const mtxNodeHtml = mtx.enabled
+      ? '<button type="button" class="topo-node" data-topo="mediamtx">' +
+          '<div class="topo-node-head"><span>MediaMTX Stream Hub</span><span class="sdot ' + (mtx.healthy ? 'ok' : 'warn') + '"></span></div>' +
+          '<div class="topo-node-sub">' + Number(mtxCounts.streams_online || 0) + ' feeds · ' +
+          Number(mtxCounts.republished_ready || 0) + ' LAN' +
+          (mtxCounts.forward_targets ? (' · ' + Number(mtxCounts.forward_targets) + ' push') : ' · :' + Number((mtx.ports && mtx.ports.rtsp) || 8554)) +
+          '</div>' +
+        '</button>'
+      : '';
+
     const topoHtml =
       '<div class="topo-col">' +
         '<button type="button" class="topo-node" data-topo="cams">' +
@@ -3868,6 +4225,7 @@ _OVERVIEW_JS = r"""
           '<div class="topo-node-head"><span>' + esc(pr.console_name || "UniFi Protect") + '</span><span class="sdot ' + (pr.aikey_ok || pr.aiport_ok ? 'ok' : 'warn') + '"></span></div>' +
           '<div class="topo-node-sub">' + esc(pr.controller_ip || "") + ' · Protect v' + esc(pr.protect_version || "?") + '</div>' +
         '</button>' +
+        mtxNodeHtml +
       '</div>' +
       svgLink1to2(!pr.aiport_ok, !(pr.aikey_ok && pr.search_db_ok), "UCP4") +
       '<div class="topo-col">' +
@@ -3891,7 +4249,10 @@ _OVERVIEW_JS = r"""
           const k = btn.dataset.topo;
           if (k === "cams") document.getElementById("ov-cameras-card").scrollIntoView({ behavior: "smooth" });
           else if (k === "gpu") document.getElementById("ov-silicon-grid").scrollIntoView({ behavior: "smooth" });
-          else if (KSConsole.role === "admin") window.location.href = "/config?tab=protect";
+          else if (k === "mediamtx") {
+            if (KSConsole.role === "admin") window.location.href = "/config?tab=mediamtx";
+            else document.getElementById("ov-cameras-card").scrollIntoView({ behavior: "smooth" });
+          } else if (KSConsole.role === "admin") window.location.href = "/config?tab=protect";
         };
       });
     }
@@ -4186,6 +4547,7 @@ def render_system_body(snapshot: dict[str, Any], cfg_payload: dict[str, Any]) ->
         <div class="row">
           <select id="sys-log-src">
             <option value="keystone">Keystone AI Container</option>
+            <option value="mediamtx">MediaMTX Video Stream Hub</option>
             <option value="whisper">Whisper Speech-to-Text</option>
             <option value="ollama">Ollama Vision-LLM</option>
             <option value="postgres">PostgreSQL Search DB</option>
@@ -4615,6 +4977,7 @@ _SETTINGS_JS = r"""
   let STATE = JSON.parse(document.getElementById("config-init").textContent);
   const form = document.getElementById("cfg-form");
   const wsForm = document.getElementById("ws-form");
+  const mtxForm = document.getElementById("mtx-form");
   const errEl = document.getElementById("cfg-err");
   const msgEl = document.getElementById("cfg-msg");
   const saveBar = document.getElementById("sticky-save-bar");
@@ -4624,6 +4987,7 @@ _SETTINGS_JS = r"""
 
   let sysDirty = false;
   let wsDirty = false;
+  let mtxDirty = false;
   let proMode = localStorage.getItem("ks_pro_mode") === "1";
 
   const FRIENDLY_DETECTORS = {
@@ -4665,7 +5029,7 @@ _SETTINGS_JS = r"""
   }
 
   function updateSaveBar() {
-    if (!sysDirty && !wsDirty) {
+    if (!sysDirty && !wsDirty && !mtxDirty) {
       saveBar.classList.remove("open");
       return;
     }
@@ -4673,6 +5037,12 @@ _SETTINGS_JS = r"""
     if (sysDirty) {
       saveBarText.innerHTML = "<strong>Unsaved appliance settings</strong> · AI detection pauses ~20–45s while reloading containers";
       saveBtn.textContent = "Apply & Reload AI Stack";
+    } else if (mtxDirty && wsDirty) {
+      saveBarText.innerHTML = "<strong>Unsaved Video Relay &amp; workspace settings</strong> · Applies live with 0s AI downtime";
+      saveBtn.textContent = "Save & Apply Live";
+    } else if (mtxDirty) {
+      saveBarText.innerHTML = "<strong>Unsaved Video Relay (MediaMTX) endpoints</strong> · Applies live with 0s AI downtime";
+      saveBtn.textContent = "Apply Stream Hub Live";
     } else {
       saveBarText.innerHTML = "<strong>Unsaved workspace &amp; room preferences</strong> · Applies immediately with 0s AI downtime";
       saveBtn.textContent = "Save Preferences";
@@ -4680,7 +5050,7 @@ _SETTINGS_JS = r"""
   }
 
   window.addEventListener("beforeunload", ev => {
-    if (sysDirty || wsDirty) { ev.preventDefault(); ev.returnValue = ""; }
+    if (sysDirty || wsDirty || mtxDirty) { ev.preventDefault(); ev.returnValue = ""; }
   });
 
   function fillSelect(sel, items, val, labelMap) {
@@ -4833,13 +5203,137 @@ _SETTINGS_JS = r"""
     renderRoomsEditor(st.rooms || []);
   }
 
+  function hydrateMtxFields(st) {
+    const m = st.mediamtx || {};
+    const ms = m.settings || {};
+    const counts = m.counts || {};
+    const badge = document.getElementById("mtx-status-badge");
+    if (badge) {
+      if (m.enabled === false) {
+        badge.className = "badge muted";
+        badge.textContent = "Disabled";
+      } else if (m.healthy) {
+        badge.className = "badge ok";
+        badge.textContent = "Healthy · " + Number(counts.streams_online || 0) + " active · " + Number(counts.republished_ready || 0) + " LAN";
+      } else {
+        badge.className = "badge warn";
+        badge.textContent = "Starting / Standby";
+      }
+    }
+    const pwBadge = document.getElementById("mtx-auth-pw-badge");
+    if (pwBadge) {
+      pwBadge.innerHTML = ms.auth_password_configured
+        ? '<span class="badge ok">Saved</span>'
+        : '<span class="badge muted">Open LAN</span>';
+    }
+    if (mtxForm) {
+      for (const bkey of [
+        "enabled", "ingest_via_mediamtx", "lan_read_enabled", "webrtc_preview_enabled",
+        "default_republish_enabled", "webrtc_enabled", "hls_enabled", "rtmp_enabled", "srt_enabled"
+      ]) {
+        if (mtxForm.elements[bkey]) mtxForm.elements[bkey].checked = ms[bkey] !== undefined ? Boolean(ms[bkey]) : true;
+      }
+      for (const tkey of [
+        "auth_user", "global_push_template", "global_push_dest_fingerprint",
+        "rtsp_port", "webrtc_port", "webrtc_udp_port", "hls_port", "rtmp_port", "srt_port"
+      ]) {
+        if (mtxForm.elements[tkey]) mtxForm.elements[tkey].value = ms[tkey] != null ? String(ms[tkey]) : "";
+      }
+      if (mtxForm.elements["auth_password"]) mtxForm.elements["auth_password"].value = "";
+      const clr = document.getElementById("mtx-clear-auth-pw");
+      if (clr) clr.checked = false;
+    }
+
+    const tbody = document.getElementById("mtx-cams-tbody");
+    if (!tbody) return;
+    const cams = m.cameras || [];
+    if (!cams.length) {
+      tbody.innerHTML = '<tr><td colspan="5" class="muted">No paired cameras discovered yet. Pair cameras in UniFi Protect and their re-publish endpoints will appear here automatically.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = cams.map(c => {
+      const urls = KSConsole.resolveBrowserStreamUrls(c.urls || {});
+      const stPill = !m.enabled
+        ? '<span class="badge muted">Hub Off</span>'
+        : (c.mtx_ready
+            ? '<span class="badge ok"><span class="sdot ok"></span>Ready' + (c.tracks && c.tracks.length ? (' · ' + esc(c.tracks.join("+"))) : '') + (c.external_readers ? (' · ' + c.external_readers + ' viewer' + (c.external_readers > 1 ? 's' : '')) : '') + '</span>'
+            : (c.routed_via_mediamtx
+                ? '<span class="badge info">Routed</span>'
+                : '<span class="badge warn">Waiting</span>'));
+      const copyBtns = [];
+      for (const [k, lbl] of [["rtsp", "RTSP"], ["webrtc", "WebRTC"], ["hls", "HLS"], ["srt", "SRT"]]) {
+        if (urls[k]) copyBtns.push('<button type="button" class="btn sec sm" data-mtx-copy="' + esc(urls[k]) + '">' + lbl + '</button>');
+      }
+      if (urls.webrtc_browser && !m.auth_required) {
+        copyBtns.push('<a class="btn sec sm" target="_blank" rel="noopener" href="' + esc(urls.webrtc_browser) + '" title="Open Live WebRTC Player">Live ↗</a>');
+      }
+      return '<tr data-mtx-cam="' + esc(c.camera_id) + '">' +
+        '<td><strong>' + esc(c.name) + '</strong><div style="margin-top:3px;display:flex;gap:6px;align-items:center;flex-wrap:wrap"><code>' + esc(c.camera_id) + '</code>' + stPill + '</div></td>' +
+        '<td><label style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-weight:600"><input type="checkbox" data-mc-repub style="transform:scale(1.12);accent-color:var(--accent-fill)"' + (c.republish_enabled ? ' checked' : '') + '/> LAN Feed</label></td>' +
+        '<td><input type="text" data-mc-slug aria-label="Stream slug for ' + esc(c.name) + '" value="' + esc(c.slug || "") + '" placeholder="stream-slug" style="width:100%;min-width:135px"/></td>' +
+        '<td><input type="text" data-mc-push aria-label="Outbound push URL for ' + esc(c.name) + '" value="' + esc(c.push_url || "") + '" placeholder="Blank = global template (or rtsp://... / rtmp://... / srt://...)" style="width:100%;min-width:220px"/></td>' +
+        '<td><div style="display:flex;gap:4px;flex-wrap:wrap">' + (copyBtns.join("") || '<span class="muted">Private</span>') + '</div></td>' +
+      '</tr>';
+    }).join("");
+
+    tbody.querySelectorAll("input").forEach(inp => {
+      const mark = () => { mtxDirty = true; updateSaveBar(); };
+      inp.addEventListener("input", mark);
+      inp.addEventListener("change", mark);
+    });
+    tbody.querySelectorAll("[data-mtx-copy]").forEach(btn => {
+      btn.onclick = () => KSConsole.copyTextToClipboard(btn.getAttribute("data-mtx-copy"), btn);
+    });
+  }
+
+  function collectMtxPayload() {
+    if (!mtxForm) return {};
+    const out = {};
+    for (const el of mtxForm.elements) {
+      if (!el.name) continue;
+      out[el.name] = el.type === "checkbox" ? el.checked : el.value;
+    }
+    const clr = document.getElementById("mtx-clear-auth-pw");
+    out.clear_auth_password = Boolean(clr && clr.checked);
+    const cams = [];
+    const tbody = document.getElementById("mtx-cams-tbody");
+    if (tbody) {
+      tbody.querySelectorAll("[data-mtx-cam]").forEach(row => {
+        cams.push({
+          camera_id: row.getAttribute("data-mtx-cam"),
+          republish_enabled: Boolean(row.querySelector("[data-mc-repub]").checked),
+          slug: (row.querySelector("[data-mc-slug]").value || "").trim(),
+          push_url: (row.querySelector("[data-mc-push]").value || "").trim()
+        });
+      });
+    }
+    out.cameras = cams;
+    return out;
+  }
+
+  async function saveMediamtxOnly() {
+    if (!mtxForm) return true;
+    const r = await KSConsole.apiJson("/api/mediamtx/save", { method: "POST", json: collectMtxPayload() });
+    if (!r.ok) {
+      flash("", r.data.error || "Could not save MediaMTX Video Stream Hub settings.");
+      return false;
+    }
+    STATE.mediamtx = r.data.mediamtx || STATE.mediamtx;
+    hydrateMtxFields(STATE);
+    mtxDirty = false;
+    updateSaveBar();
+    return r.data.message || "Saved & updated MediaMTX Video Stream Hub live (0s AI downtime).";
+  }
+
   function hydrate(st) {
     STATE = st;
     hydrateSysFields(st);
     hydrateWsFields(st);
+    hydrateMtxFields(st);
     renderHardwareAndBadges(st);
     sysDirty = false;
     wsDirty = false;
+    mtxDirty = false;
     updateSaveBar();
     applyProMode(proMode);
   }
@@ -4858,7 +5352,7 @@ _SETTINGS_JS = r"""
     const r = await KSConsole.apiJson("/api/config/state");
     if (!r.ok) return;
     const keepSys = preserveSys === true && sysDirty;
-    if (!keepSys && !wsDirty) {
+    if (!keepSys && !wsDirty && !mtxDirty) {
       hydrate(r.data);
       return;
     }
@@ -4881,6 +5375,10 @@ _SETTINGS_JS = r"""
       STATE.rooms = r.data.rooms;
       hydrateWsFields(r.data);
     }
+    if (!mtxDirty) {
+      STATE.mediamtx = r.data.mediamtx;
+      hydrateMtxFields(r.data);
+    }
     renderHardwareAndBadges(r.data);
     updateSaveBar();
   }
@@ -4900,6 +5398,31 @@ _SETTINGS_JS = r"""
   if (wsForm) {
     wsForm.addEventListener("input", () => { wsDirty = true; updateSaveBar(); });
     wsForm.addEventListener("change", () => { wsDirty = true; updateSaveBar(); });
+  }
+  if (mtxForm) {
+    mtxForm.addEventListener("input", () => { mtxDirty = true; updateSaveBar(); });
+    mtxForm.addEventListener("change", () => { mtxDirty = true; updateSaveBar(); });
+  }
+  const mtxApplyBtn = document.getElementById("mtx-apply-btn");
+  if (mtxApplyBtn) {
+    mtxApplyBtn.onclick = async () => {
+      flash("", "");
+      const okMsg = await saveMediamtxOnly();
+      if (okMsg) flash(typeof okMsg === "string" ? okMsg : "MediaMTX Video Stream Hub updated live.", "");
+    };
+  }
+  const mtxRefreshBtn = document.getElementById("mtx-refresh-btn");
+  if (mtxRefreshBtn) {
+    mtxRefreshBtn.onclick = async () => {
+      const r = await KSConsole.apiJson("/api/mediamtx/state");
+      if (r.ok && r.data.mediamtx) {
+        STATE.mediamtx = r.data.mediamtx;
+        hydrateMtxFields(STATE);
+        mtxDirty = false;
+        updateSaveBar();
+        flash("Refreshed live MediaMTX stream telemetry.", "");
+      }
+    };
   }
   discardBtn.onclick = () => { flash("", ""); hydrate(STATE); };
 
@@ -4959,14 +5482,23 @@ _SETTINGS_JS = r"""
 
   async function saveChanges(networkAction, allowInUse) {
     flash("", "");
+    let liveMsgs = [];
     if (wsDirty) {
       const okWs = await saveWorkspaceOnly();
       if (!okWs) return;
-      if (!sysDirty && !networkAction) {
-        flash("Saved room names, digest scope, consent & report preferences (0s downtime).", "");
+      liveMsgs.push("Saved workspace & room preferences");
+    }
+    if (mtxDirty) {
+      const mtxMsg = await saveMediamtxOnly();
+      if (!mtxMsg) return;
+      liveMsgs.push(typeof mtxMsg === "string" ? mtxMsg : "Saved Video Relay endpoints");
+    }
+    if (!sysDirty && !networkAction) {
+      if (liveMsgs.length) {
+        flash(liveMsgs.join(" · "), "");
         await reloadConfigState(true);
-        return;
       }
+      return;
     }
     const r = await KSConsole.apiJson("/api/config/save", {
       method: "POST",
@@ -5174,7 +5706,7 @@ def render_config_body(
     viewer_pin_enabled: bool = False,
     active_tab: str = "workspace",
 ) -> str:
-    valid_tabs = ("workspace", "protect", "network", "gpu", "vision_det", "llm_stt", "models", "backup", "system")
+    valid_tabs = ("workspace", "protect", "mediamtx", "network", "gpu", "vision_det", "llm_stt", "models", "backup", "system")
     init_tab = active_tab if active_tab in valid_tabs else "workspace"
     full_state = {
         **cfg_payload,
@@ -5203,6 +5735,7 @@ def render_config_body(
 
         <div class="snav-group">UniFi &amp; Network</div>
         <button type="button" class="snav-btn" data-stab="protect">UniFi Protect Pairing</button>
+        <button type="button" class="snav-btn" data-stab="mediamtx">Video Relay (MediaMTX)</button>
         <button type="button" class="snav-btn" data-stab="network">Network &amp; Firewall</button>
 
         <div class="snav-group">AI &amp; Silicon</div>
@@ -5283,6 +5816,82 @@ def render_config_body(
               <table>
                 <thead><tr><th>Friendly Room Name</th><th>Camera ID &amp; Records</th><th>Daily Digest Scope</th></tr></thead>
                 <tbody id="ws-rooms-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- PANE 1B: VIDEO RELAY & RE-PUBLISHER (MEDIAMTX) -->
+        <section class="cfg-pane" data-pane="mediamtx">
+          <form id="mtx-form" onsubmit="return false;" class="card">
+            <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:10px">
+              <div>
+                <h2 style="margin:0">MediaMTX Video Stream Hub &amp; Re-Publisher</h2>
+                <div class="muted">Pulls each UniFi Protect camera feed once via <code>bluenviron/mediamtx</code>, feeds NVIDIA NVDEC AI locally, and re-publishes zero-transcode video streams on configurable LAN &amp; outbound push endpoints.</div>
+              </div>
+              <div class="row" style="align-items:center">
+                <span id="mtx-status-badge" class="badge info">Checking...</span>
+                <button type="button" class="btn sec sm" id="mtx-refresh-btn">Refresh</button>
+                <button type="button" class="btn sm" id="mtx-apply-btn">Apply Stream Hub Live</button>
+              </div>
+            </div>
+
+            <div class="two-col" style="margin-bottom:12px">
+              <label class="chk-card"><input type="checkbox" name="enabled"/><div><strong>Enable MediaMTX Stream Hub</strong><div class="help-hint">Single-pull zero-copy stream fan-out service</div></div></label>
+              <label class="chk-card"><input type="checkbox" name="ingest_via_mediamtx"/><div><strong>Route GPU AI Ingest Through MediaMTX</strong><div class="help-hint">One upstream Protect pull shared by NVDEC AI &amp; viewers (auto-fallback if hub stops)</div></div></label>
+              <label class="chk-card"><input type="checkbox" name="lan_read_enabled"/><div><strong>Allow LAN Stream Playback</strong><div class="help-hint">Serve RTSP, WebRTC, LL-HLS, RTMP &amp; SRT feeds on LAN</div></div></label>
+              <label class="chk-card"><input type="checkbox" name="webrtc_preview_enabled"/><div><strong>Live WebRTC Preview in Camera Inspector</strong><div class="help-hint">1-click browser video preview inside Overview → Inspect</div></div></label>
+            </div>
+
+            <div class="form-grid">
+              <div class="field">
+                <label>Global Outbound Push Endpoint Template (Optional — zero-transcode forward)</label>
+                <input type="text" name="global_push_template" placeholder="e.g. rtsp://192.168.1.50:8554/unifi/{{stream}} or rtmp://192.168.1.50:1935/live/{{slug}}"/>
+                <div class="help-hint">Placeholders: <code>{{stream}}</code>, <code>{{slug}}</code>, <code>{{camera_id}}</code> · Supports <code>rtsp://</code>, <code>rtsps://</code>, <code>rtmp://</code>, <code>rtmps://</code>, <code>srt://</code>, <code>whip://</code></div>
+              </div>
+              <div class="field">
+                <label>Optional LAN Reader Username (blank = open LAN playback)</label>
+                <input type="text" name="auth_user" placeholder="Leave blank for open LAN playback"/>
+              </div>
+              <div class="field">
+                <label>Optional LAN Reader Password</label>
+                <input type="password" name="auth_password" placeholder="Leave blank to keep current"/>
+                <label class="help-hint" style="display:flex;align-items:center;gap:6px">
+                  <input type="checkbox" id="mtx-clear-auth-pw"/> Clear password (open LAN) <span id="mtx-auth-pw-badge"></span>
+                </label>
+              </div>
+            </div>
+
+            <details class="adv-box">
+              <summary>Protocol Ports, Listener Toggles &amp; Outbound TLS Fingerprint</summary>
+              <div class="form-grid">
+                <div class="field"><label>RTSP TCP Port</label><input type="number" name="rtsp_port" min="1024" max="65535"/></div>
+                <div class="field"><label>WebRTC HTTP / WHEP Port</label><input type="number" name="webrtc_port" min="1024" max="65535"/></div>
+                <div class="field"><label>WebRTC ICE UDP Port</label><input type="number" name="webrtc_udp_port" min="1024" max="65535"/></div>
+                <div class="field"><label>Low-Latency HLS HTTP Port</label><input type="number" name="hls_port" min="1024" max="65535"/></div>
+                <div class="field"><label>RTMP TCP Port</label><input type="number" name="rtmp_port" min="1024" max="65535"/></div>
+                <div class="field"><label>SRT UDP Port</label><input type="number" name="srt_port" min="1024" max="65535"/></div>
+                <label class="chk-card"><input type="checkbox" name="webrtc_enabled"/><div><strong>Enable WebRTC / WHEP Server</strong></div></label>
+                <label class="chk-card"><input type="checkbox" name="hls_enabled"/><div><strong>Enable Low-Latency HLS Server</strong></div></label>
+                <label class="chk-card"><input type="checkbox" name="rtmp_enabled"/><div><strong>Enable RTMP Server</strong></div></label>
+                <label class="chk-card"><input type="checkbox" name="srt_enabled"/><div><strong>Enable SRT Server</strong></div></label>
+                <label class="chk-card"><input type="checkbox" name="default_republish_enabled"/><div><strong>Auto Re-Publish Newly Paired Cameras</strong></div></label>
+                <div class="field"><label>Outbound RTSPS Target SHA-256 Fingerprint (Optional)</label><input type="text" name="global_push_dest_fingerprint" placeholder="64-hex SHA-256 certificate fingerprint"/></div>
+              </div>
+            </details>
+          </form>
+
+          <div class="card">
+            <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:10px">
+              <div>
+                <h2 style="margin:0">Per-Camera Re-Publish Slugs &amp; Outbound Push Endpoints</h2>
+                <div class="muted">Customize each camera's clean stream URL slug or push it to an external RTSP / RTMP / SRT / WHIP server. Unchecked cameras still route privately to GPU NVDEC without LAN playback.</div>
+              </div>
+            </div>
+            <div style="overflow-x:auto">
+              <table>
+                <thead><tr><th>Camera / Room &amp; Track Status</th><th>Re-Publish</th><th>Stream Path Slug</th><th>Outbound Push Endpoint URL</th><th>Playback URLs</th></tr></thead>
+                <tbody id="mtx-cams-tbody"></tbody>
               </table>
             </div>
           </div>

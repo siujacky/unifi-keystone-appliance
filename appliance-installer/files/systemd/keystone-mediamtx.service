@@ -1,0 +1,23 @@
+[Unit]
+Description=Keystone MediaMTX Video Stream Hub & Multi-Protocol Re-Publisher
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+Before=keystone.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=KEYSTONE_DIR=/opt/keystone
+WorkingDirectory=/opt/keystone
+ExecStartPre=/usr/bin/python3 /usr/local/lib/keystone-appliance/mediamtx_hub_lib.py --keystone-dir /opt/keystone ensure
+ExecStartPre=-/usr/bin/python3 /usr/local/lib/keystone-appliance/mediamtx_hub_lib.py --keystone-dir /opt/keystone sync-firewall
+ExecStart=/usr/bin/python3 /usr/local/lib/keystone-appliance/mediamtx_hub_lib.py --keystone-dir /opt/keystone sync-service
+ExecReload=/usr/bin/python3 /usr/local/lib/keystone-appliance/mediamtx_hub_lib.py --keystone-dir /opt/keystone ensure
+ExecReload=-/usr/bin/python3 /usr/local/lib/keystone-appliance/mediamtx_hub_lib.py --keystone-dir /opt/keystone sync-firewall
+ExecReload=/usr/bin/python3 /usr/local/lib/keystone-appliance/mediamtx_hub_lib.py --keystone-dir /opt/keystone sync-service --force-recreate
+ExecStop=-/usr/bin/docker compose -p keystone-mediamtx --project-directory /opt/keystone -f /opt/keystone/docker-compose.mediamtx.yml stop
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target
