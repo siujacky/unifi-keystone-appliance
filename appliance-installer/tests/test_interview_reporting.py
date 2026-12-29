@@ -253,7 +253,14 @@ class Hierarchical15mTo1hRollupTests(unittest.TestCase):
         with zipfile.ZipFile(zip_out, "r") as zf:
             self.assertEqual(
                 set(zf.namelist()),
-                {"Interview-Record.html", "Interview-Record.md", "Transcript.txt", "Subtitles.srt"},
+                {
+                    "Interview-Record.html",
+                    "Interview-Record.md",
+                    "Interview-Record.json",
+                    "Transcript.txt",
+                    "Subtitles.srt",
+                    "SHA256SUMS.txt",
+                },
             )
 
         # Per-camera 3-tier semantic zoom payload: Level 1 Hourly -> Level 2 15-Min -> Level 3 Raw Script

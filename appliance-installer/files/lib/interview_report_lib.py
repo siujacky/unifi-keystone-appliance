@@ -350,10 +350,13 @@ class InterviewStore:
                     ON generated_reports (report_kind, report_date, created_ms DESC);
                 """
             )
-            # Add protect_camera_id column safely if upgrading an earlier schema
+            # Add protect_camera_id and pinned (Legal Hold) columns safely if upgrading an earlier schema
             cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(interview_rooms)").fetchall()}
             if "protect_camera_id" not in cols:
                 conn.execute("ALTER TABLE interview_rooms ADD COLUMN protect_camera_id TEXT NOT NULL DEFAULT ''")
+            rep_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(generated_reports)").fetchall()}
+            if "pinned" not in rep_cols:
+                conn.execute("ALTER TABLE generated_reports ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
             defaults = {
                 "daily_report_time": "23:55",
                 "daily_auto_enabled": "1",
@@ -361,6 +364,8 @@ class InterviewStore:
                 "default_summary_lang": "en",
                 "default_consent_notice": DEFAULT_CONSENT_NOTICE,
                 "portal_lan_enabled": "1",
+                "org_name": "",
+                "retention_days": "0",
             }
             for k, v in defaults.items():
                 conn.execute(
@@ -456,6 +461,51 @@ class InterviewStore:
                 return True
         return False
 
+    def has_viewer_secret(self) -> bool:
+        st = self.get_settings()
+        return bool(st.get("viewer_pin_salt_b64") and st.get("viewer_pin_hash_b64"))
+
+    def set_viewer_secret(self, secret: str) -> None:
+        cleaned = (secret or "").strip()
+        if len(cleaned) < 4 or len(cleaned) > 64:
+            raise ValueError("Viewer PIN/password must be between 4 and 64 characters")
+        if self.verify_portal_secret(cleaned):
+            raise ValueError("Viewer PIN/password must be different from the Admin PIN/password")
+        salt = secrets.token_bytes(16)
+        digest = hashlib.pbkdf2_hmac("sha256", cleaned.encode("utf-8"), salt, PBKDF2_ITERATIONS)
+        self.set_settings({
+            "viewer_pin_salt_b64": base64.b64encode(salt).decode("ascii"),
+            "viewer_pin_hash_b64": base64.b64encode(digest).decode("ascii"),
+            "viewer_pin_iterations": str(PBKDF2_ITERATIONS),
+        })
+
+    def clear_viewer_secret(self) -> None:
+        self.set_settings({
+            "viewer_pin_salt_b64": "",
+            "viewer_pin_hash_b64": "",
+            "viewer_pin_iterations": "",
+        })
+
+    def verify_portal_role(self, candidate: str) -> str | None:
+        """Return 'admin' if candidate matches Admin/tty1 PIN, 'viewer' if it matches Viewer PIN, else None."""
+        cand = (candidate or "").strip()
+        if not cand:
+            return None
+        if self.verify_portal_secret(cand):
+            return "admin"
+        st = self.get_settings()
+        if st.get("viewer_pin_salt_b64") and st.get("viewer_pin_hash_b64"):
+            try:
+                salt = base64.b64decode(st["viewer_pin_salt_b64"])
+                expected = base64.b64decode(st["viewer_pin_hash_b64"])
+                iters = max(10_000, int(st.get("viewer_pin_iterations") or PBKDF2_ITERATIONS))
+                got = hashlib.pbkdf2_hmac("sha256", cand.encode("utf-8"), salt, iters)
+                if hmac.compare_digest(got, expected):
+                    return "viewer"
+            except (ValueError, TypeError):
+                pass
+        return None
+
     # ------------------------------------------------------------------
     # Camera / Room Labels & Daily-Report Inclusion
     # ------------------------------------------------------------------
@@ -505,7 +555,16 @@ class InterviewStore:
             cid = str(existing["camera_id"])
         st = self.get_settings()
         eff_name = (room_name if room_name is not None else existing.get("room_name") or f"Camera {cid}").strip() or f"Camera {cid}"
-        eff_enabled = int(bool(enabled)) if enabled is not None else int(existing.get("enabled", 1))
+        if enabled is not None:
+            eff_enabled = int(bool(enabled))
+        elif "enabled" in existing:
+            eff_enabled = int(existing["enabled"])
+        else:
+            with contextlib.closing(self._connect()) as conn:
+                has_tr = conn.execute(
+                    "SELECT 1 FROM transcript_segments WHERE camera_id = ? LIMIT 1", (cid,)
+                ).fetchone() is not None
+            eff_enabled = 1 if has_tr else 0
         lang = (summary_lang if summary_lang is not None else existing.get("summary_lang") or st.get("default_summary_lang") or "en")
         if lang not in SUMMARY_LANGUAGES:
             lang = "en"
@@ -998,10 +1057,268 @@ class InterviewStore:
             )
         self._touch_db_perms()
 
+    def set_report_pinned(self, report_id: str, pinned: bool) -> bool:
+        with contextlib.closing(self._connect()) as conn, conn:
+            cur = conn.execute(
+                "UPDATE generated_reports SET pinned = ? WHERE report_id = ?",
+                (1 if pinned else 0, report_id),
+            )
+            changed = int(cur.rowcount or 0) > 0
+        if changed:
+            self._touch_db_perms()
+        return changed
+
+    def delete_report(self, report_id: str) -> bool:
+        rep = self.get_report(report_id)
+        if rep is None:
+            return False
+        if int(rep.get("pinned") or 0) == 1:
+            raise ValueError("Report is protected by Legal Hold; remove Legal Hold before deleting.")
+        iv_root = self.paths.interview_dir.resolve()
+        for col in ("html_rel_path", "md_rel_path", "json_rel_path", "srt_rel_path", "txt_rel_path", "zip_rel_path"):
+            rel = str(rep.get(col) or "").strip()
+            if not rel:
+                continue
+            cand = (iv_root / rel).resolve()
+            if cand != iv_root and cand.is_relative_to(iv_root) and cand.is_file():
+                with contextlib.suppress(OSError):
+                    cand.unlink()
+                    parent = cand.parent
+                    if parent != iv_root and parent.is_relative_to(iv_root) and parent.name == report_id:
+                        with contextlib.suppress(OSError):
+                            parent.rmdir()
+        with contextlib.closing(self._connect()) as conn, conn:
+            conn.execute("DELETE FROM generated_reports WHERE report_id = ?", (report_id,))
+        self._touch_db_perms()
+        return True
+
+    def prune_expired_records(self, retention_days: int | None = None) -> dict[str, int]:
+        days = retention_days if retention_days is not None else int(self.get_setting("retention_days", "0") or 0)
+        if days <= 0:
+            return {"retention_days": 0, "transcripts": 0, "events": 0, "summaries": 0, "reports": 0}
+        cutoff_ms = now_ms() - (int(days) * 86_400_000)
+        old_rep_ids: list[str] = []
+        with contextlib.closing(self._connect()) as conn:
+            old_rep_ids = [
+                str(r["report_id"])
+                for r in conn.execute(
+                    "SELECT report_id FROM generated_reports WHERE end_ms < ? AND COALESCE(pinned, 0) = 0",
+                    (cutoff_ms,),
+                ).fetchall()
+            ]
+        rep_deleted = sum(1 for rid in old_rep_ids if self.delete_report(rid))
+        with contextlib.closing(self._connect()) as conn, conn:
+            c1 = conn.execute("DELETE FROM transcript_segments WHERE start_ms < ?", (cutoff_ms,)).rowcount
+            c2 = conn.execute("DELETE FROM timeline_events WHERE start_ms < ?", (cutoff_ms,)).rowcount
+            c3 = conn.execute("DELETE FROM summaries_15m WHERE slot_end_ms < ?", (cutoff_ms,)).rowcount
+            c4 = conn.execute("DELETE FROM summaries_1h WHERE hour_end_ms < ?", (cutoff_ms,)).rowcount
+            conn.execute("DELETE FROM party_aliases WHERE end_ms > 0 AND end_ms < ?", (cutoff_ms,))
+        self._touch_db_perms()
+        return {
+            "retention_days": int(days),
+            "transcripts": max(0, int(c1 or 0)),
+            "events": max(0, int(c2 or 0)),
+            "summaries": max(0, int(c3 or 0)) + max(0, int(c4 or 0)),
+            "reports": rep_deleted,
+        }
+
+    def search_all(
+        self,
+        query: str,
+        *,
+        camera_id: str = "ALL",
+        date_from: str = "",
+        date_to: str = "",
+        kind: str = "all",
+        limit: int = 60,
+    ) -> dict[str, Any]:
+        """Full-text multi-token search across transcripts, 15m English topics, participants, and room notes."""
+        raw_q = " ".join((query or "").strip().split())
+        tokens = [t.lower() for t in raw_q.split(" ") if t]
+        max_items = max(1, min(200, int(limit)))
+        k_filter = (kind or "all").strip().lower()
+        if k_filter not in {"all", "speech", "summary", "people"}:
+            k_filter = "all"
+        if not tokens:
+            return {"ok": True, "query": "", "kind": k_filter, "count": 0, "results": []}
+
+        def _esc_like(tok: str) -> str:
+            return "%" + tok.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+        like_patterns = [_esc_like(t) for t in tokens[:6]]
+        cam_norm = self.resolve_canonical_camera_id(camera_id) if (camera_id and camera_id.upper() != "ALL") else ""
+        min_ms = day_bounds_ms(date_from)[0] if date_from.strip() else 0
+        max_ms = day_bounds_ms(date_to)[1] if date_to.strip() else 0
+
+        room_map = {r["camera_id"]: r["room_name"] for r in self.list_rooms()}
+        speech_items: list[dict[str, Any]] = []
+        summary_items: list[dict[str, Any]] = []
+        people_items: list[dict[str, Any]] = []
+
+        def _anchor_fields(cid: str, ts_ms: int) -> dict[str, Any]:
+            d_loc = _local_dt(ts_ms)
+            d_str = d_loc.strftime("%Y-%m-%d")
+            h_idx = d_loc.hour
+            q_idx = h_idx * 4 + (d_loc.minute // 15)
+            rname = room_map.get(cid) or f"Camera {cid}"
+            return {
+                "camera_id": cid,
+                "room_name": rname,
+                "timestamp_ms": ts_ms,
+                "date": d_str,
+                "clock": d_loc.strftime("%H:%M:%S"),
+                "hour_index": h_idx,
+                "quarter_index": q_idx,
+            }
+
+        with contextlib.closing(self._connect()) as conn:
+            # 1) Verbatim Speech Transcripts
+            if k_filter in {"all", "speech"}:
+                wh_tr = ["LOWER(text || ' ' || speaker_label) LIKE ? ESCAPE '\\'" for _ in like_patterns]
+                args_tr: list[Any] = list(like_patterns)
+                if cam_norm:
+                    wh_tr.append("camera_id = ?")
+                    args_tr.append(cam_norm)
+                if min_ms:
+                    wh_tr.append("start_ms >= ?")
+                    args_tr.append(min_ms)
+                if max_ms:
+                    wh_tr.append("start_ms < ?")
+                    args_tr.append(max_ms)
+                for r in conn.execute(
+                    f"SELECT id, camera_id, start_ms, language, speaker_label, text FROM transcript_segments "
+                    f"WHERE {' AND '.join(wh_tr)} ORDER BY start_ms DESC LIMIT ?",
+                    (*args_tr, max_items),
+                ).fetchall():
+                    anc = _anchor_fields(str(r["camera_id"]), int(r["start_ms"]))
+                    speech_items.append({
+                        **anc,
+                        "kind": "speech",
+                        "badge": str(r["language"] or "Speech"),
+                        "speaker": str(r["speaker_label"] or ""),
+                        "snippet": str(r["text"])[:280],
+                        "zoom": 3,
+                    })
+
+            # 2) 15-Minute English Summaries & Topics
+            if k_filter in {"all", "summary"}:
+                wh_s = ["LOWER(topics_json || ' ' || parties_json || ' ' || actions_summary) LIKE ? ESCAPE '\\'" for _ in like_patterns]
+                args_s: list[Any] = list(like_patterns)
+                if cam_norm:
+                    wh_s.append("camera_id = ?")
+                    args_s.append(cam_norm)
+                if min_ms:
+                    wh_s.append("slot_start_ms >= ?")
+                    args_s.append(min_ms)
+                if max_ms:
+                    wh_s.append("slot_start_ms < ?")
+                    args_s.append(max_ms)
+                for r in conn.execute(
+                    f"SELECT camera_id, slot_start_ms, topics_json, parties_json FROM summaries_15m "
+                    f"WHERE {' AND '.join(wh_s)} ORDER BY slot_start_ms DESC LIMIT ?",
+                    (*args_s, max_items if k_filter == "summary" else max(15, max_items // 2)),
+                ).fetchall():
+                    anc = _anchor_fields(str(r["camera_id"]), int(r["slot_start_ms"]))
+                    topics = json.loads(str(r["topics_json"] or "[]"))
+                    parties = json.loads(str(r["parties_json"] or "[]"))
+                    summary_items.append({
+                        **anc,
+                        "kind": "summary",
+                        "badge": "15m Summary",
+                        "speaker": ", ".join(str(p) for p in parties[:3]),
+                        "snippet": " · ".join(str(t) for t in topics)[:280],
+                        "zoom": 2,
+                    })
+
+            # 3) Room Notes & Smart Action Events + 4) Tagged Participants
+            if k_filter in {"all", "people"}:
+                wh_e = ["LOWER(summary_text || ' ' || party_names_json) LIKE ? ESCAPE '\\'" for _ in like_patterns]
+                args_e: list[Any] = list(like_patterns)
+                if cam_norm:
+                    wh_e.append("camera_id = ?")
+                    args_e.append(cam_norm)
+                if min_ms:
+                    wh_e.append("start_ms >= ?")
+                    args_e.append(min_ms)
+                if max_ms:
+                    wh_e.append("start_ms < ?")
+                    args_e.append(max_ms)
+                for r in conn.execute(
+                    f"SELECT camera_id, start_ms, kind, summary_text FROM timeline_events "
+                    f"WHERE {' AND '.join(wh_e)} ORDER BY (CASE WHEN kind = 'note' THEN 0 ELSE 1 END), start_ms DESC LIMIT ?",
+                    (*args_e, max_items if k_filter == "people" else max(15, max_items // 2)),
+                ).fetchall():
+                    anc = _anchor_fields(str(r["camera_id"]), int(r["start_ms"]))
+                    ev_kind = str(r["kind"] or "event")
+                    people_items.append({
+                        **anc,
+                        "kind": "note" if ev_kind == "note" else "action",
+                        "badge": "Consent / Note" if ev_kind == "note" else ev_kind.capitalize(),
+                        "speaker": "",
+                        "snippet": str(r["summary_text"] or "")[:280],
+                        "zoom": 3,
+                    })
+
+                wh_p = ["LOWER(display_name || ' ' || role_note) LIKE ? ESCAPE '\\'" for _ in like_patterns]
+                args_p: list[Any] = list(like_patterns)
+                if cam_norm:
+                    wh_p.append("(camera_id = ? OR camera_id = '*')")
+                    args_p.append(cam_norm)
+                for r in conn.execute(
+                    f"SELECT camera_id, start_ms, created_ms, display_name, role_note FROM party_aliases "
+                    f"WHERE {' AND '.join(wh_p)} ORDER BY created_ms DESC LIMIT ?",
+                    (*args_p, max_items if k_filter == "people" else 20),
+                ).fetchall():
+                    ts_ref = int(r["start_ms"]) if int(r["start_ms"] or 0) > 0 else int(r["created_ms"] or now_ms())
+                    if (min_ms and ts_ref < min_ms) or (max_ms and ts_ref >= max_ms):
+                        continue
+                    cid_val = str(r["camera_id"] or "")
+                    anc = _anchor_fields(cid_val if cid_val != "*" else (cam_norm or "ALL"), ts_ref)
+                    role = f" ({r['role_note']})" if r["role_note"] else ""
+                    people_items.append({
+                        **anc,
+                        "kind": "party",
+                        "badge": "Participant",
+                        "speaker": str(r["display_name"]),
+                        "snippet": f"Tagged participant: {r['display_name']}{role}",
+                        "zoom": 2,
+                    })
+
+        people_items.sort(key=lambda x: (x["kind"] not in {"note", "party"}, -int(x["timestamp_ms"])))
+        if k_filter == "speech":
+            trimmed = speech_items[:max_items]
+        elif k_filter == "summary":
+            trimmed = summary_items[:max_items]
+        elif k_filter == "people":
+            trimmed = people_items[:max_items]
+        else:
+            # Reserve balanced slots so heavy speech activity never starves consent notes, participants, or summaries
+            p_quota = min(len(people_items), max(8, max_items // 4))
+            s_quota = min(len(summary_items), max(8, max_items // 4))
+            sp_quota = max(0, max_items - p_quota - s_quota)
+            chosen = speech_items[:sp_quota] + summary_items[:s_quota] + people_items[:p_quota]
+            if len(chosen) < max_items:
+                rem = max_items - len(chosen)
+                extras = speech_items[sp_quota:] + summary_items[s_quota:] + people_items[p_quota:]
+                chosen.extend(extras[:rem])
+            chosen.sort(key=lambda x: (x["kind"] != "speech", -int(x["timestamp_ms"])))
+            trimmed = chosen[:max_items]
+        return {"ok": True, "query": raw_q, "kind": k_filter, "count": len(trimmed), "results": trimmed}
+
 
 # ---------------------------------------------------------------------------
 # Camera Discovery (Live Keystone Status + Cameras with Transcripts/Actions)
 # ---------------------------------------------------------------------------
+
+def _friendly_camera_fallback(cid: str, raw_name: str = "") -> str:
+    cleaned = re.sub(r"^\[P\d+\]\s*", "", (raw_name or "").strip())
+    if cleaned and cleaned.upper() != cid.upper() and cleaned.upper() != f"CAMERA {cid.upper()}":
+        return cleaned
+    if re.fullmatch(r"[0-9A-F]{12}", cid.upper()):
+        mac = ":".join(cid.upper()[i : i + 2] for i in range(0, 12, 2))
+        return f"Camera {mac}"
+    return f"Camera {cid}"
+
 
 def discover_cameras(
     store: InterviewStore,
@@ -1030,11 +1347,12 @@ def discover_cameras(
 
     for room in store.list_rooms():
         cid = room["camera_id"]
+        clean_rname = _friendly_camera_fallback(cid, room["room_name"])
         by_id[cid] = {
             "camera_id": cid,
             "protect_camera_id": str(room.get("protect_camera_id") or ""),
-            "live_name": room["room_name"],
-            "room_name": room["room_name"],
+            "live_name": clean_rname,
+            "room_name": clean_rname,
             "enabled": bool(room["enabled"]),
             "summary_lang": room["summary_lang"],
             "consent_notice": room["consent_notice"],
@@ -1055,11 +1373,8 @@ def discover_cameras(
             cid = store.resolve_canonical_camera_id(str(cam.get("deviceId") or cam.get("id") or ""))
             if not cid or cid == "UNKNOWN":
                 continue
-            live_name = (
-                str(cam.get("name") or "").strip()
-                or str(name_map.get(cid) or "").strip()
-                or f"Camera {cid}"
-            )
+            raw_live = str(cam.get("name") or "").strip() or str(name_map.get(cid) or "").strip()
+            live_name = _friendly_camera_fallback(cid, raw_live)
             frames = int(cam.get("framesAnalyzed") or 0)
             online = bool(cam.get("relayRunning") or frames > 0)
             if cid in by_id:
@@ -1071,7 +1386,7 @@ def discover_cameras(
                     "protect_camera_id": "",
                     "live_name": live_name,
                     "room_name": live_name,
-                    "enabled": True,
+                    "enabled": tr_counts.get(cid, 0) > 0,
                     "summary_lang": default_lang,
                     "consent_notice": "",
                     "online": online,
@@ -1083,15 +1398,13 @@ def discover_cameras(
 
     for cid in sorted(set(tr_counts) | set(ev_counts)):
         if cid and cid != "UNKNOWN" and cid not in by_id:
-            nm = seen_names.get(cid, "").strip() or f"Camera {cid}"
-            if nm.upper() == cid:
-                nm = f"Camera {cid}"
+            nm = _friendly_camera_fallback(cid, seen_names.get(cid, ""))
             by_id[cid] = {
                 "camera_id": cid,
                 "protect_camera_id": "",
                 "live_name": nm,
                 "room_name": nm,
-                "enabled": True,
+                "enabled": tr_counts.get(cid, 0) > 0,
                 "summary_lang": default_lang,
                 "consent_notice": "",
                 "online": True,
@@ -1335,14 +1648,22 @@ def _deterministic_slot_summary(
         return ("No activity recorded.", [])
     action_summary = "; ".join(actions[:4]) if actions else "Active room session"
     if not transcripts:
-        return action_summary, ["No audible speech recorded during this slot (visual occupancy/actions only)."]
+        return action_summary, ["Visual room occupancy recorded (no audible conversation)."]
 
-    langs = sorted({str(t.get("language") or "auto") for t in transcripts if t.get("language")})
-    full_text = " ".join(str(t["text"]) for t in transcripts)
-    sentences = [s.strip() for s in re.split(r"(?<=[.!?。！？])\s+", full_text) if s.strip()]
-    excerpts = sentences[:3] if sentences else [full_text[:220]]
-    lang_badge = f" [{', '.join(langs)}]" if langs else ""
-    topics = [f"Recorded {len(transcripts)} speech segment(s){lang_badge}: {ex[:180]}" for ex in excerpts]
+    topics: list[str] = []
+    for t in transcripts[:4]:
+        lang_code = str(t.get("language") or "").strip().upper()
+        prefix = f"[{lang_code}] " if lang_code and lang_code != "EN" else ""
+        for sent in re.split(r"(?<=[.!?。！？])\s+", str(t["text"]).strip()):
+            clean = sent.strip()
+            if clean:
+                topics.append(f"{prefix}{clean[:200]}")
+            if len(topics) >= 4:
+                break
+        if len(topics) >= 4:
+            break
+    if not topics:
+        topics = [str(transcripts[0]["text"])[:200]]
     return action_summary, topics
 
 
@@ -1812,11 +2133,19 @@ def synthesize_camera_buckets(
     )
     rollup_source = hourly_for_exec or buckets
     total_segs = sum(int(b["transcript_count"]) for b in buckets)
+    bullet_lines: list[str] = []
+    for b in rollup_source[:6]:
+        for raw_t in (b.get("topics") or [])[:3]:
+            stripped = re.sub(r"^\[[0-9]{2}:[0-9]{2}\s*[–-]\s*[0-9]{2}:[0-9]{2}\]\s*", "", str(raw_t)).strip()
+            entry = f"• {b['slot_label']} — {stripped}"
+            if entry not in bullet_lines:
+                bullet_lines.append(entry)
     det_exec = (
-        f"{room_name}: {len(buckets)} active slot(s), {total_segs} transcript segment(s). "
-        f"Parties: {', '.join(all_parties) if all_parties else 'Unidentified'}. "
-        + " | ".join(f"[{b['slot_label']}] {'; '.join(b['topics'][:2])}" for b in rollup_source[:6])
-    )
+        f"{room_name} · {len(buckets)} active window{'s' if len(buckets) != 1 else ''} · "
+        f"{total_segs} speech segment{'s' if total_segs != 1 else ''} · "
+        f"Participants: {', '.join(all_parties) if all_parties else 'None tagged'}\n"
+        + "\n".join(bullet_lines[:8])
+    ).strip()
     chat_fn = llm_fn if llm_fn is not None else default_ollama_chat
     base_url, model = detect_ollama_settings(store.paths.keystone_dir)
     exec_sys = (
@@ -1958,30 +2287,56 @@ def render_report_html(
     *,
     consent_notice: str,
     participant_copy: bool = False,
+    org_name: str = "",
 ) -> str:
     esc = html.escape
     b_min = int(report["bucket_minutes"])
-    gran = "15-Minute Summary Breakdown" if b_min == 15 else (
-        "1-Hour Rollup (Synthesized from 15-Minute Summaries)" if b_min == 60
+    gran = "15-Minute Detail" if b_min == 15 else (
+        "Hourly Overview (Synthesized from 15-Minute Summaries)" if b_min == 60
         else "Unified Session Record"
     )
     parties = report.get("parties") or []
     buckets = report.get("buckets") or []
     total_segs = sum(int(b.get("transcript_count") or 0) for b in buckets)
+    canonical_transcript = [
+        (str(s.get("clock") or ""), str(s.get("language") or ""), str(s.get("speaker") or ""), str(s.get("text") or ""))
+        for b in buckets for s in (b.get("transcripts") or [])
+    ]
+    rec_digest = hashlib.sha256(
+        json.dumps(
+            {
+                "id": report.get("report_id"),
+                "start": report.get("start_ms"),
+                "end": report.get("end_ms"),
+                "parties": parties,
+                "consent": consent_notice or DEFAULT_CONSENT_NOTICE,
+                "transcript": canonical_transcript,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()[:20].upper()
+    compiled_ts = fmt_datetime(int(report.get("created_ms") or now_ms()))
+    room_display = str(report.get("room_name") or report["camera_id"]).strip()
+    cam_code = str(report["camera_id"]).strip()
+    show_cam_code = (not room_display) or (room_display.upper() == f"CAMERA {cam_code.upper()}")
 
     slot_rows_html: list[str] = []
     cards_html: list[str] = []
     for idx, b in enumerate(buckets, start=1):
         p_badges = "".join(f'<span class="badge party">{esc(str(p))}</span>' for p in (b.get("parties") or [])) or '<span class="muted">—</span>'
         t_items = "".join(f"<li>{esc(str(t))}</li>" for t in (b.get("topics") or [])) or "<li>—</li>"
-        a_items = "".join(f"<li><code>{esc(str(a))}</code></li>" for a in (b.get("action_events") or []))
+        a_items = "".join(
+            f'<li class="{"sec-notes" if "Note:" in str(a) else ""}">{esc(str(a))}</li>'
+            for a in (b.get("action_events") or [])
+        )
         sub15_html = ""
         if b.get("sub_15m_summaries"):
             s15_items = "".join(
                 f"<li><strong>{esc(str(s['slot_label']))}:</strong> {esc('; '.join(str(x) for x in (s.get('topics') or [])))}</li>"
                 for s in b["sub_15m_summaries"]
             )
-            sub15_html = f'<div style="margin-bottom:10px"><h4>Source 15-Minute Summaries</h4><ul>{s15_items}</ul></div>'
+            sub15_html = f'<div class="sec-summaries" style="margin-bottom:10px"><h4>15-Minute Breakdown</h4><ul>{s15_items}</ul></div>'
 
         tr_rows = "".join(
             f'<div class="tr-line"><span class="tr-ts">{esc(str(s["clock"]))}</span>'
@@ -1990,48 +2345,61 @@ def render_report_html(
             + f'<span class="tr-txt">{esc(str(s["text"]))}</span></div>'
             for s in (b.get("transcripts") or [])
         )
+        b_rname = str(b.get("room_name") or b["camera_id"])
+        raw_act_sum = str(b.get("actions_summary") or "—")
+        no_note_parts = [
+            p.strip() for p in re.split(r"\s*[;|]\s*", raw_act_sum)
+            if p.strip() and "Note:" not in p
+        ]
+        clean_act_sum = "; ".join(no_note_parts) if no_note_parts else "Active room session"
         slot_rows_html.append(
             f'<tr><td><a href="#slot-{idx}">{esc(str(b["slot_label"]))}</a></td>'
-            f'<td>{esc(str(b.get("room_name") or b["camera_id"]))}</td>'
+            f'<td>{esc(b_rname)}</td>'
             f"<td>{p_badges}</td>"
             f"<td><ul>{t_items}</ul></td>"
             f'<td class="num">{int(b.get("transcript_count") or 0)}</td></tr>'
         )
         cards_html.append(
             f'<section class="slot-card" id="slot-{idx}">'
-            f'<div class="slot-head"><div><h3>{esc(str(b["slot_label"]))} · {esc(str(b.get("room_name") or b["camera_id"]))}</h3>'
-            f'<div class="slot-sub">Observed Actions: {esc(str(b.get("actions_summary") or "—"))}</div></div>'
+            f'<div class="slot-head"><div><h3>{esc(str(b["slot_label"]))} · {esc(b_rname)}</h3>'
+            f'<div class="slot-sub sec-actions">Room Activity: <span class="notes-shown">{esc(raw_act_sum)}</span><span class="notes-hidden">{esc(clean_act_sum)}</span></div></div>'
             f'<div class="slot-parties">{p_badges}</div></div>'
-            f'<div class="slot-grid"><div><h4>Topics &amp; Key Points (English Summary)</h4><ul>{t_items}</ul></div>'
-            + (f'<div><h4>Observed Action Log</h4><ul class="act-list">{a_items}</ul></div>' if a_items else "")
+            f'<div class="slot-grid"><div class="sec-summaries"><h4>Key Points &amp; Topics Discussed (English)</h4><ul>{t_items}</ul></div>'
+            + (f'<div class="sec-actions"><h4>Observed Room Activity</h4><ul class="act-list">{a_items}</ul></div>' if a_items else "")
             + "</div>"
             + sub15_html
             + (
-                f'<details open class="tr-box"><summary>Raw Verbatim Transcript ({int(b.get("transcript_count") or 0)} segments)</summary>'
+                f'<details open class="tr-box sec-verbatim"><summary>Verbatim Speech Transcript ({int(b.get("transcript_count") or 0)} segments)</summary>'
                 f'<div class="tr-body">{tr_rows}</div></details>'
                 if tr_rows
-                else '<div class="muted no-tr">No audible conversation recorded in this slot.</div>'
+                else '<div class="muted no-tr sec-verbatim">No audible conversation recorded in this window.</div>'
             )
             + "</section>"
         )
 
-    sign_html = ""
-    if participant_copy:
-        sign_html = """
-        <section class="sign-box">
-          <h3>Participant Copy &amp; Recording Acknowledgement</h3>
-          <p class="muted">All attendees confirmed prior consent to recording upon entering the interview room (video retained on UniFi Protect DVR).</p>
-          <div class="sign-grid">
-            <div><div class="sign-line"></div><span>Party A Name, Signature &amp; Date</span></div>
-            <div><div class="sign-line"></div><span>Party B Name, Signature &amp; Date</span></div>
-          </div>
-        </section>
-        """
+    sign_display = "block" if participant_copy else "none"
+    sign_entries = list(parties) if parties else ["Party A — Name", "Party B — Name"]
+    sign_cells = "".join(
+        f'<div><div class="sign-line"></div><span>{esc(str(p))} · Signature &amp; Date</span></div>'
+        for p in sign_entries
+    )
+    sign_html = f"""
+    <section class="sign-box" id="sec-signatures" style="display:{sign_display}">
+      <h3>Participant Copy &amp; Recording Acknowledgement</h3>
+      <p class="muted">All attendees confirmed prior consent to recording upon entering the room. Video remains stored locally on the on-premises UniFi Protect NVR.</p>
+      <div class="sign-grid">
+        {sign_cells}
+      </div>
+    </section>
+    """
 
     empty_html = (
-        '<div class="empty-box">No occupied interview sessions or speech segments were recorded in this window.</div>'
+        '<div class="empty-box">No occupied sessions or speech segments were recorded in this window.</div>'
         if not buckets else ""
     )
+    masthead_html = f'<div class="masthead">{esc(org_name.strip())}</div>' if org_name.strip() else ""
+    room_meta_val = f'{esc(room_display)} (<code>{esc(cam_code)}</code>)' if show_cam_code else esc(room_display)
+    back_href = "/adhoc" if participant_copy else "/daily"
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -2041,86 +2409,172 @@ def render_report_html(
 <title>{esc(str(report["title"]))}</title>
 <style>
   :root {{
-    --ink: #0f172a; --muted: #475569; --line: #cbd5e1; --bg: #f8fafc;
-    --card: #ffffff; --brand: #1e3a8a; --accent: #eff6ff; --party-bg: #dbeafe;
+    --ink: #1d1d1f; --muted: #5c5c61; --line: #d2d2d7; --bg: #f5f5f7;
+    --card: #ffffff; --brand: #0062e0; --accent: #f2f6fc; --party-bg: #e5f0ff;
   }}
   * {{ box-sizing: border-box; }}
   body {{
     margin: 0; padding: 24px; background: var(--bg); color: var(--ink);
-    font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Noto Sans CJK HK", "PingFang HK", "Microsoft JhengHei", "Segoe UI", sans-serif;
+    font: 14px/1.58 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Noto Sans CJK HK", "PingFang HK", "Segoe UI", sans-serif;
   }}
-  .page {{ max-width: 1060px; margin: 0 auto; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 28px 32px; }}
-  .toolbar {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; gap: 12px; }}
-  .btn {{ background: var(--brand); color: #fff; border: 0; border-radius: 6px; padding: 8px 14px; font-weight: 600; cursor: pointer; text-decoration: none; font-size: 13px; }}
-  .consent {{ background: #fefce8; border: 1px solid #fde047; border-left: 4px solid #ca8a04; padding: 10px 14px; border-radius: 6px; font-size: 12.5px; margin-bottom: 18px; }}
-  h1 {{ font-size: 22px; margin: 0 0 6px; color: var(--brand); }}
-  .meta-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; background: var(--accent); border: 1px solid #bfdbfe; border-radius: 8px; padding: 12px 16px; margin-bottom: 18px; font-size: 13px; }}
-  .exec-box {{ border: 1px solid var(--line); border-radius: 8px; padding: 14px 18px; margin-bottom: 22px; background: #fff; white-space: pre-wrap; }}
-  .exec-box h2 {{ margin: 0 0 8px; font-size: 16px; color: var(--brand); }}
+  .preview-studio {{
+    max-width: 1060px; margin: 0 auto 14px; background: rgba(255,255,255,0.86); backdrop-filter: saturate(180%) blur(18px);
+    border: 1px solid var(--line); border-radius: 12px; padding: 12px 18px;
+    display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
+    box-shadow: 0 4px 16px rgba(0,0,0,0.05);
+  }}
+  .studio-toggles {{ display: flex; gap: 14px; flex-wrap: wrap; align-items: center; font-size: 13px; font-weight: 500; }}
+  .studio-toggles label {{ display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }}
+  .page {{
+    max-width: 1060px; margin: 0 auto; background: var(--card); border: 1px solid var(--line);
+    border-radius: 14px; padding: 34px 40px; box-shadow: 0 2px 12px rgba(0,0,0,0.04);
+  }}
+  .btn {{
+    background: var(--brand); color: #fff; border: 0; border-radius: 8px; padding: 9px 16px;
+    font-weight: 600; cursor: pointer; text-decoration: none; font-size: 13px;
+  }}
+  .btn:hover {{ filter: brightness(0.94); }}
+  .masthead {{ font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--brand); margin-bottom: 4px; }}
+  .consent {{ background: #fffbeb; border: 1px solid #fde68a; border-left: 4px solid #d97706; padding: 10px 14px; border-radius: 8px; font-size: 12.5px; margin-bottom: 20px; }}
+  h1 {{ font-size: 23px; font-weight: 600; letter-spacing: -0.01em; margin: 0 0 10px; color: var(--ink); }}
+  h2 {{ font-size: 16.5px; font-weight: 600; margin: 22px 0 10px; color: var(--ink); }}
+  .meta-grid {{
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px;
+    background: var(--accent); border: 1px solid #cfe0fc; border-radius: 10px; padding: 13px 16px; margin-bottom: 20px; font-size: 13px;
+  }}
+  .exec-box {{ border: 1px solid var(--line); border-radius: 10px; padding: 16px 20px; margin-bottom: 22px; background: #fff; white-space: pre-wrap; }}
+  .exec-box h2 {{ margin: 0 0 8px; font-size: 15.5px; color: var(--brand); }}
   table {{ width: 100%; border-collapse: collapse; margin-bottom: 24px; font-size: 13px; }}
-  th, td {{ border: 1px solid var(--line); padding: 8px 10px; vertical-align: top; text-align: left; }}
-  th {{ background: #f1f5f9; font-weight: 700; }}
+  th, td {{ border: 1px solid var(--line); padding: 9px 11px; vertical-align: top; text-align: left; }}
+  th {{ background: #f5f5f7; font-weight: 600; }}
   td ul {{ margin: 0; padding-left: 18px; }}
   td.num {{ text-align: right; font-variant-numeric: tabular-nums; }}
-  .badge {{ display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; margin: 1px 4px 1px 0; }}
-  .badge.party {{ background: var(--party-bg); color: #1e40af; }}
-  .slot-card {{ border: 1px solid var(--line); border-radius: 8px; padding: 16px 18px; margin-bottom: 16px; page-break-inside: avoid; }}
-  .slot-head {{ display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; border-bottom: 1px solid #e2e8f0; padding-bottom: 10px; margin-bottom: 12px; flex-wrap: wrap; }}
-  .slot-head h3 {{ margin: 0; font-size: 16px; color: var(--brand); }}
+  .badge {{ display: inline-block; padding: 3px 9px; border-radius: 7px; font-size: 12px; font-weight: 600; margin: 2px 4px 2px 0; line-height: 1.35; }}
+  .badge.party {{ background: var(--party-bg); color: #004bb5; }}
+  td a {{ color: var(--brand); text-decoration: none; font-weight: 600; }}
+  td a:hover {{ text-decoration: underline; }}
+  .slot-card {{ border: 1px solid var(--line); border-radius: 10px; padding: 16px 20px; margin-bottom: 16px; break-inside: avoid; page-break-inside: avoid; }}
+  .slot-head {{ display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; border-bottom: 1px solid #ebebf0; padding-bottom: 10px; margin-bottom: 12px; flex-wrap: wrap; }}
+  .slot-head h3 {{ margin: 0; font-size: 16px; font-weight: 600; color: var(--ink); }}
   .slot-sub {{ color: var(--muted); font-size: 13px; margin-top: 3px; }}
-  .slot-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; margin-bottom: 10px; }}
-  .slot-grid h4 {{ margin: 0 0 6px; font-size: 13.5px; color: #334155; }}
+  .slot-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; margin-bottom: 10px; }}
+  .slot-grid h4 {{ margin: 0 0 6px; font-size: 13px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }}
   .slot-grid ul {{ margin: 0; padding-left: 18px; }}
-  .act-list code {{ font-size: 12px; color: #334155; }}
-  .tr-box {{ background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 8px 12px; }}
-  .tr-box summary {{ cursor: pointer; font-weight: 600; font-size: 13px; color: #1e293b; }}
-  .tr-body {{ margin-top: 8px; display: flex; flex-direction: column; gap: 5px; }}
-  .tr-line {{ font-size: 13px; line-height: 1.5; }}
-  .tr-ts {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--muted); margin-right: 8px; }}
-  .tr-lang {{ background: #e2e8f0; color: #334155; border-radius: 4px; padding: 0 5px; font-size: 11px; margin-right: 6px; }}
+  .act-list li {{ font-size: 13px; color: #3a3a3c; margin-bottom: 3px; }}
+  .tr-box {{ background: #f9f9fb; border: 1px solid #e5e5ea; border-radius: 8px; padding: 9px 13px; }}
+  .tr-box summary {{ cursor: pointer; font-weight: 600; font-size: 13px; color: var(--ink); }}
+  .tr-body {{ margin-top: 9px; display: flex; flex-direction: column; gap: 6px; }}
+  .tr-line {{ font-size: 13.5px; line-height: 1.52; }}
+  .tr-ts {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--muted); margin-right: 8px; font-variant-numeric: tabular-nums; }}
+  .tr-lang {{ background: #e8f0fe; color: #004bb5; border-radius: 4px; padding: 1px 6px; font-size: 11px; font-weight: 600; margin-right: 6px; }}
   .tr-spk {{ color: var(--brand); }}
   .muted {{ color: var(--muted); }}
-  .no-tr, .empty-box {{ padding: 10px; font-size: 13px; background: #f8fafc; border-radius: 6px; }}
-  .sign-box {{ margin-top: 28px; border-top: 2px solid var(--ink); padding-top: 16px; page-break-inside: avoid; }}
-  .sign-grid {{ display: grid; grid-template-columns: 1fr 1fr; gap: 36px; margin-top: 34px; }}
-  .sign-line {{ border-bottom: 1px solid var(--ink); height: 28px; margin-bottom: 6px; }}
+  .no-tr, .empty-box {{ padding: 10px; font-size: 13px; background: #f9f9fb; border-radius: 8px; }}
+  .sign-box {{ margin-top: 30px; border-top: 1.5px solid var(--ink); padding-top: 18px; break-inside: avoid; page-break-inside: avoid; }}
+  .sign-grid {{ display: grid; grid-template-columns: 1fr 1fr; gap: 40px; margin-top: 36px; }}
+  .sign-line {{ border-bottom: 1px solid var(--ink); height: 30px; margin-bottom: 6px; }}
+  .prov-foot {{
+    margin-top: 26px; padding-top: 12px; border-top: 1px solid #e5e5ea;
+    display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; font-size: 11.5px; color: var(--muted);
+  }}
+  .notes-hidden {{ display: none; }}
+  body.hide-summaries .sec-summaries {{ display: none !important; }}
+  body.hide-verbatim .sec-verbatim {{ display: none !important; }}
+  body.hide-actions .sec-actions {{ display: none !important; }}
+  body.hide-notes .sec-notes, body.hide-notes .notes-shown {{ display: none !important; }}
+  body.hide-notes .notes-hidden {{ display: inline !important; }}
+  .extract-notice {{
+    display: none; background: #eff6ff; border: 1px solid #bfdbfe; color: #1e40af;
+    border-radius: 8px; padding: 8px 12px; font-size: 12.5px; font-weight: 600; margin-bottom: 14px;
+  }}
+  body.hide-verbatim .extract-notice, body.hide-summaries .extract-notice, body.hide-notes .extract-notice {{ display: block; }}
   @media print {{
     @page {{ size: A4; margin: 12mm; }}
     body {{ background: #fff; padding: 0; }}
-    .page {{ border: 0; padding: 0; max-width: none; }}
+    .page {{ border: 0; padding: 0; max-width: none; box-shadow: none; }}
     .no-print {{ display: none !important; }}
-    details.tr-box {{ open: true; }}
+    td a {{ color: inherit; text-decoration: none; }}
   }}
 </style>
 </head>
 <body>
-<div class="page">
-  <div class="toolbar no-print">
-    <span class="muted">{esc("Participant Official Transcript Copy" if participant_copy else "Management Compliance Report")}</span>
-    <button class="btn" onclick="window.print()">Print / Save as PDF</button>
+<div class="preview-studio no-print">
+  <div style="display:flex;align-items:center;gap:12px">
+    <a href="{back_href}" class="btn" style="background:#e8ecf3;color:#1d1d1f">← Reports</a>
+    <div>
+      <strong>{esc("Participant Transcript Copy · Print Preview" if participant_copy else "Official Room Report · Print Preview")}</strong>
+      <div class="muted" style="font-size:12px">Choose sections to include before printing or saving as PDF</div>
+    </div>
   </div>
+  <div class="studio-toggles">
+    <label><input type="checkbox" id="tog-sum" checked/> Summaries</label>
+    <label><input type="checkbox" id="tog-ver" checked/> Verbatim Transcript</label>
+    <label><input type="checkbox" id="tog-act" checked/> Room Activity</label>
+    <label><input type="checkbox" id="tog-not" checked/> Staff Notes</label>
+    <label><input type="checkbox" id="tog-sig"{" checked" if participant_copy else ""}/> Signature Block</label>
+    <button class="btn" type="button" onclick="window.print()">Print / Save PDF</button>
+  </div>
+</div>
+
+<div class="page">
   <div class="consent">{esc(consent_notice or DEFAULT_CONSENT_NOTICE)}</div>
+  <div class="extract-notice" id="extract-notice">Partial Extract — Selected sections omitted at print time.</div>
+  {masthead_html}
   <h1>{esc(str(report["title"]))}</h1>
   <div class="meta-grid">
-    <div><strong>Room / Camera:</strong><br/>{esc(str(report.get("room_name") or report["camera_id"]))} (<code>{esc(str(report["camera_id"]))}</code>)</div>
-    <div><strong>Time Range:</strong><br/>{esc(fmt_datetime(int(report["start_ms"])))}<br/>→ {esc(fmt_datetime(int(report["end_ms"])))}</div>
-    <div><strong>Granularity:</strong><br/>{esc(gran)} ({len(buckets)} active slots, {total_segs} speech segs)</div>
-    <div><strong>Parties:</strong><br/>{"".join(f'<span class="badge party">{esc(str(p))}</span>' for p in parties) or '<span class="muted">None tagged</span>'}</div>
+    <div><strong>Room:</strong><br/>{room_meta_val}</div>
+    <div><strong>Session Window:</strong><br/>{esc(fmt_datetime(int(report["start_ms"])))}<br/>→ {esc(fmt_datetime(int(report["end_ms"])))}</div>
+    <div><strong>Summary Mode:</strong><br/>{esc(gran)} ({len(buckets)} active slots, {total_segs} speech segments)</div>
+    <div><strong>Participants:</strong><br/>{"".join(f'<span class="badge party">{esc(str(p))}</span>' for p in parties) or '<span class="muted">None tagged</span>'}</div>
   </div>
 
-  <div class="exec-box"><h2>Executive Summary</h2>{esc(str(report.get("executive_summary") or ""))}</div>
+  <div class="exec-box sec-summaries"><h2>Executive Summary</h2>{esc(str(report.get("executive_summary") or ""))}</div>
 
-  {('<h2>Schedule Overview</h2><table><thead><tr><th>Slot</th><th>Room</th><th>Parties</th><th>Topics Discussed</th><th>Speech</th></tr></thead><tbody>' + "".join(slot_rows_html) + "</tbody></table>") if slot_rows_html else ""}
+  {('<div class="sec-summaries"><h2>Schedule Overview</h2><table><thead><tr><th>Time</th><th>Room</th><th>Participants</th><th>Topics Discussed</th><th>Speech</th></tr></thead><tbody>' + "".join(slot_rows_html) + "</tbody></table></div>") if slot_rows_html else ""}
 
-  <h2>Detailed Slot Actions &amp; Verbatim Transcript</h2>
+  <h2>Session Details &amp; Verbatim Transcript</h2>
   {empty_html}
   {"".join(cards_html)}
   {sign_html}
+  <footer class="prov-foot">
+    <span>Generated 100% On-Premises by Keystone Local AI · Video Retained on Local UniFi Protect NVR</span>
+    <span>Compiled: {esc(compiled_ts)} · ID: {esc(str(report.get("report_id") or ""))} · Content SHA-256: {rec_digest}</span>
+  </footer>
 </div>
 <script>
+(function() {{
+  const map = [
+    ["tog-sum", "hide-summaries"],
+    ["tog-ver", "hide-verbatim"],
+    ["tog-act", "hide-actions"],
+    ["tog-not", "hide-notes"]
+  ];
+  for (const [id, cls] of map) {{
+    const el = document.getElementById(id);
+    if (el) el.addEventListener("change", () => document.body.classList.toggle(cls, !el.checked));
+  }}
+  const sigChk = document.getElementById("tog-sig");
+  const sigBox = document.getElementById("sec-signatures");
+  if (sigChk && sigBox) {{
+    sigChk.addEventListener("change", () => {{ sigBox.style.display = sigChk.checked ? "block" : "none"; }});
+  }}
+  // Expand all <details class="tr-box"> automatically before printing so collapsed verbatim transcripts are never omitted in PDFs
+  let closedBeforePrint = [];
+  window.addEventListener("beforeprint", () => {{
+    closedBeforePrint = [];
+    if (document.body.classList.contains("hide-verbatim")) return;
+    document.querySelectorAll("details.tr-box").forEach(d => {{
+      if (!d.open) {{ closedBeforePrint.push(d); d.open = true; }}
+    }});
+  }});
+  window.addEventListener("afterprint", () => {{
+    closedBeforePrint.forEach(d => {{ d.open = false; }});
+    closedBeforePrint = [];
+  }});
   if (new URLSearchParams(window.location.search).get("print") === "1") {{
     window.addEventListener("load", () => setTimeout(() => window.print(), 250));
   }}
+}})();
 </script>
 </body>
 </html>
@@ -2231,7 +2685,8 @@ def generate_daily_report(
     html_p = out_dir / f"{report_id}.html"
     md_p = out_dir / f"{report_id}.md"
     json_p = out_dir / f"{report_id}.json"
-    _atomic_write(html_p, render_report_html(record, consent_notice=notice_text, participant_copy=False))
+    org_name = store.get_setting("org_name", "")
+    _atomic_write(html_p, render_report_html(record, consent_notice=notice_text, participant_copy=False, org_name=org_name))
     _atomic_write(md_p, render_report_markdown(record, consent_notice=notice_text))
     _atomic_write(json_p, json.dumps(record, indent=2, ensure_ascii=False) + "\n")
 
@@ -2313,7 +2768,8 @@ def generate_adhoc_report(
     srt_p = out_dir / "Subtitles.srt"
     zip_p = out_dir / f"Participant-Transcript-Copy-{stamp_slug}.zip"
 
-    _atomic_write(html_p, render_report_html(record, consent_notice=notice_text, participant_copy=True))
+    org_name = store.get_setting("org_name", "")
+    _atomic_write(html_p, render_report_html(record, consent_notice=notice_text, participant_copy=True, org_name=org_name))
     _atomic_write(md_p, render_report_markdown(record, consent_notice=notice_text))
     _atomic_write(
         txt_p,
@@ -2335,6 +2791,18 @@ def generate_adhoc_report(
         zf.write(txt_p, arcname="Transcript.txt")
         zf.write(srt_p, arcname="Subtitles.srt")
         zf.write(md_p, arcname="Interview-Record.md")
+        zf.write(json_p, arcname="Interview-Record.json")
+        sums_lines = []
+        for fp, arc_nm in (
+            (html_p, "Interview-Record.html"),
+            (txt_p, "Transcript.txt"),
+            (srt_p, "Subtitles.srt"),
+            (md_p, "Interview-Record.md"),
+            (json_p, "Interview-Record.json"),
+        ):
+            dg = hashlib.sha256(fp.read_bytes()).hexdigest()
+            sums_lines.append(f"{dg}  {arc_nm}")
+        zf.writestr("SHA256SUMS.txt", "\n".join(sums_lines) + "\n")
     ensure_shared_permissions(zip_p, is_dir=False)
 
     iv_root = store.paths.interview_dir.resolve()

@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""Per-Camera Interactive Zoom Timeline (Hourly -> 15-Min -> Raw Script) & Report Web Portal (:8090).
+"""Keystone Local AI Appliance Web Console, Conversation Browser & Report Studio (:8090).
 
-- Raw speech transcripts preserve whatever language is spoken (auto-detected across 100+ languages by Whisper Large-v3).
-- Every 15-minute summary and 1-hour rollup (synthesized from the 15-minute summaries) is generated in English.
-- Video remains on the UniFi Protect DVR (zero duplicate MP4 storage or extra video processes).
+Apple HIG x Ubiquiti UniFi OS Architecture:
+  - 5-Destination UniFi OS Left Icon Rail (Overview, Cameras, Reports, System, Settings; iOS bottom tab bar on <768px)
+  - Adaptive Apple Light & UniFi OS Dark glassmorphic design tokens (zero external CDNs, 100% offline LAN)
+  - ⌘K Global Spotlight Search across all multilingual transcripts, English summaries, participants, and room notes
+  - Role-aware PBKDF2 authentication (Admin full control + optional Staff/Viewer read/tag/export role) + CSRF + lockout
+  - Raw speech preserves 100+ auto-detected spoken languages; 15m -> 1h rollups summarize in English (or configured lang)
+  - Video remains on the UniFi Protect NVR (zero duplicate MP4 storage or extra video processes)
 """
 
 from __future__ import annotations
@@ -51,11 +55,11 @@ LOCKOUT_SECONDS = 60.0
 
 
 class SessionManager:
-    """In-memory HttpOnly session & CSRF token manager with per-IP brute-force lockout."""
+    """In-memory HttpOnly session, role ('admin' | 'viewer') & CSRF manager with per-IP brute-force lockout."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._sessions: dict[str, tuple[float, str]] = {}
+        self._sessions: dict[str, tuple[float, str, str]] = {}
         self._failures: dict[str, tuple[int, float]] = {}
 
     def check_lockout(self, client_ip: str) -> int:
@@ -84,17 +88,18 @@ class SessionManager:
         with self._lock:
             self._failures.pop(client_ip, None)
 
-    def create_session(self) -> tuple[str, str]:
+    def create_session(self, role: str = "admin") -> tuple[str, str]:
         tok = secrets.token_urlsafe(32)
         csrf = secrets.token_urlsafe(24)
+        eff_role = "viewer" if role == "viewer" else "admin"
         with self._lock:
             now = time.monotonic()
-            for k in [k for k, (exp, _) in self._sessions.items() if exp <= now]:
+            for k in [k for k, (exp, _, _) in self._sessions.items() if exp <= now]:
                 self._sessions.pop(k, None)
-            self._sessions[tok] = (now + SESSION_TTL_SECONDS, csrf)
+            self._sessions[tok] = (now + SESSION_TTL_SECONDS, csrf, eff_role)
         return tok, csrf
 
-    def validate(self, token: str) -> str | None:
+    def validate_with_role(self, token: str) -> tuple[str, str] | None:
         if not token:
             return None
         now = time.monotonic()
@@ -102,12 +107,16 @@ class SessionManager:
             rec = self._sessions.get(token)
             if rec is None:
                 return None
-            exp, csrf = rec
+            exp, csrf, role = rec
             if now >= exp:
                 self._sessions.pop(token, None)
                 return None
-            self._sessions[token] = (now + SESSION_TTL_SECONDS, csrf)
-            return csrf
+            self._sessions[token] = (now + SESSION_TTL_SECONDS, csrf, role)
+            return csrf, role
+
+    def validate(self, token: str) -> str | None:
+        hit = self.validate_with_role(token)
+        return hit[0] if hit is not None else None
 
     def destroy(self, token: str) -> None:
         if token:
@@ -120,45 +129,87 @@ class SessionManager:
             self._failures.clear()
 
 
+_BASE_LAYOUT_CSS = """
+  * { box-sizing: border-box; }
+  body { margin: 0; }
+  .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-end; }
+  .field { display: flex; flex-direction: column; gap: 4px; min-width: 160px; flex: 1; }
+  .exec-pre { white-space: pre-wrap; border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+
+  /* Interactive 3-Level Zoom Timeline Styles */
+  .sticky-zoom {
+    position: sticky; top: 64px; z-index: 20;
+    backdrop-filter: saturate(180%) blur(18px); -webkit-backdrop-filter: saturate(180%) blur(18px);
+    border: 1px solid var(--line); border-radius: 14px; padding: 14px 16px; margin-bottom: 16px;
+    box-shadow: var(--shadow-1);
+  }
+  .date-chips { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+  .date-chip {
+    font-size: 12px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line);
+    text-decoration: none; font-weight: 600;
+  }
+  .cam-lane { border: 1px solid var(--line); border-radius: 14px; padding: 16px 18px; margin-bottom: 16px; box-shadow: var(--shadow-1); }
+  .cam-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+  .cam-title { font-size: 16.5px; font-weight: 600; }
+  .ruler-wrap { border: 1px solid var(--line); border-radius: 10px; margin-bottom: 12px; user-select: none; }
+  .ruler-track {
+    display: grid; grid-template-columns: repeat(96, 1fr); gap: 1px;
+    overflow: hidden; cursor: pointer;
+  }
+  .q-cell { transition: filter 0.12s; position: relative; }
+  .q-cell:hover { filter: brightness(0.86); }
+  .ruler-hours {
+    display: grid; grid-template-columns: repeat(24, 1fr); font-size: 10.5px; color: var(--text-2);
+    margin-top: 5px; font-variant-numeric: tabular-nums;
+  }
+  .tl-spine { position: relative; padding-left: 18px; border-left: 2px solid var(--line-strong); margin-left: 6px; display: flex; flex-direction: column; gap: 10px; }
+  .tl-node {
+    position: relative; border: 1px solid var(--line); border-radius: 11px; padding: 12px 15px;
+    transition: border-color 0.14s, box-shadow 0.14s;
+  }
+  .tl-node.clickable { cursor: pointer; }
+  .tl-node.clickable:hover { border-color: var(--accent); }
+  .tl-node::before {
+    content: ""; position: absolute; left: -24px; top: 16px; width: 10px; height: 10px;
+    border-radius: 50%; background: var(--accent); border: 2px solid var(--surface); box-shadow: 0 0 0 1px var(--accent);
+  }
+  .tl-node.has-speech::before { background: var(--dot-ok); box-shadow: 0 0 0 1px var(--dot-ok); }
+  .tl-node-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+  .tl-time { font-weight: 600; font-size: 14px; font-variant-numeric: tabular-nums; }
+  .tl-topics { margin: 5px 0 0; padding-left: 18px; }
+  .tl-topics li { margin-bottom: 3px; }
+  .tl-hint { font-size: 11.5px; color: var(--accent); font-weight: 600; }
+  .raw-line {
+    display: flex; gap: 10px; align-items: baseline; padding: 7px 11px; border-radius: 8px;
+    font-size: 13.5px; border-left: 3px solid var(--line-strong);
+  }
+  .raw-ts { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--text-2); flex-shrink: 0; font-variant-numeric: tabular-nums; }
+  .focus-bar {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    border: 1px solid var(--line); border-radius: 9px; padding: 7px 11px; margin-bottom: 10px; font-size: 12.5px;
+  }
+"""
+
+
 def _portal_shell_html(
     *,
     title: str,
     active_nav: str,
     body_html: str,
     csrf_token: str = "",
+    role: str = "admin",
+    org_name: str = "",
+    local_privacy_ok: bool = True,
     flash_msg: str = "",
     flash_err: str = "",
     authenticated: bool = True,
+    onboarding_mode: bool = False,
+    narrow_onboard: bool = False,
     wide_wrap: bool = False,
 ) -> str:
     esc = html.escape
-    nav_html = ""
     csrf_meta = f'<meta name="csrf-token" content="{esc(csrf_token)}"/>' if (authenticated and csrf_token) else ""
-    if authenticated:
-        tabs = [
-            ("monitor", "/monitor", "NOC Monitor"),
-            ("config", "/config", "Appliance Config"),
-            ("wizard", "/wizard", "Setup Wizard"),
-            ("timeline", "/timeline", "Camera Timeline"),
-            ("daily", "/daily", "Daily Reports"),
-            ("adhoc", "/adhoc", "Ad-Hoc Copy"),
-            ("live", "/live", "Parties & Notes"),
-            ("settings", "/settings", "Rooms & Schedule"),
-        ]
-        links = "".join(
-            f'<a class="nav-link{" active" if key == active_nav else ""}" href="{href}">{esc(label)}</a>'
-            for key, href, label in tabs
-        )
-        nav_html = f"""
-        <nav class="topbar">
-          <div class="brand">Keystone Appliance Console &amp; Report Portal <span>NOC Monitor · 8-Tab Config · English 15m → 1h Reports</span></div>
-          <div class="nav-links">{links}</div>
-          <form method="post" action="/logout" style="margin:0">
-            <input type="hidden" name="csrf_token" value="{esc(csrf_token)}"/>
-            <button type="submit" class="btn-ghost">Sign Out</button>
-          </form>
-        </nav>
-        """
+    role_meta = f'<meta name="portal-role" content="{esc(role)}"/>' if authenticated else ""
 
     banners = ""
     if flash_msg:
@@ -166,150 +217,161 @@ def _portal_shell_html(
     if flash_err:
         banners += f'<div class="alert err">{esc(flash_err)}</div>'
 
+    theme_switcher = """
+    <div class="theme-seg" role="group" aria-label="Color theme">
+      <button type="button" class="theme-btn" data-set-theme="auto">Auto</button>
+      <button type="button" class="theme-btn" data-set-theme="light">Light</button>
+      <button type="button" class="theme-btn" data-set-theme="dark">Dark</button>
+    </div>
+    """
+
+    if not authenticated or onboarding_mode:
+        wrap_cls = "onboard-wrap narrow" if narrow_onboard else "onboard-wrap"
+        shell_body = f"""
+        <div class="onboard-bg">
+          <div style="position:fixed;top:16px;right:20px;z-index:20">{theme_switcher}</div>
+          <main class="{wrap_cls}">
+            {banners}
+            {body_html}
+          </main>
+        </div>
+        """
+    else:
+        # 5-Destination UniFi OS Left Icon Rail (Viewer sees Overview, Cameras, Reports)
+        nav_group = {
+            "monitor": "monitor",
+            "timeline": "timeline",
+            "live": "daily",
+            "daily": "daily",
+            "adhoc": "daily",
+            "system": "system",
+            "config": "config",
+            "settings": "config",
+            "wizard": "config",
+        }.get(active_nav, active_nav)
+
+        rail_items = [
+            ("monitor", "/monitor", "ico-home", "Overview"),
+            ("timeline", "/timeline", "ico-cameras", "Cameras"),
+            ("daily", "/daily", "ico-reports", "Reports"),
+        ]
+        if role == "admin":
+            rail_items.extend([
+                ("system", "/system", "ico-system", "System"),
+                ("config", "/config", "ico-settings", "Settings"),
+            ])
+
+        rail_links = "".join(
+            f'<a class="rail-item{" active" if key == nav_group else ""}"'
+            f'{" aria-current=\"page\"" if key == nav_group else ""} href="{href}" title="{esc(lbl)}">'
+            f'<svg class="ico"><use href="#{ico}"/></svg><span>{esc(lbl)}</span></a>'
+            for key, href, ico, lbl in rail_items
+        )
+
+        org_badge = f'<span class="badge muted desktop-only">{esc(org_name)}</span>' if org_name.strip() else ""
+        priv_cls = "trust-pill desktop-only" if local_privacy_ok else "trust-pill warn desktop-only"
+        priv_txt = "100% On-Premises · Zero Cloud" if local_privacy_ok else "External Vision URL Active"
+        mob_priv = (
+            '<span class="badge ok mobile-only" title="100% On-Premises · Zero Cloud"><svg class="ico sm"><use href="#ico-shield"/></svg>Local</span>'
+            if local_privacy_ok
+            else '<span class="badge warn mobile-only" title="External Vision URL Active"><svg class="ico sm"><use href="#ico-alert"/></svg>Ext</span>'
+        )
+        role_badge = '<span class="badge info">Viewer</span>' if role == "viewer" else ""
+        maint_btn = (
+            '<button type="button" class="btn-ghost desktop-only" data-open-maint title="System Maintenance">'
+            '<svg class="ico sm"><use href="#ico-power"/></svg><span>Maintenance</span></button>'
+            if role == "admin" else ""
+        )
+
+        shell_body = f"""
+        <div class="unifi-app">
+          <aside class="unifi-rail" aria-label="Primary navigation">
+            <div class="rail-group">
+              <a class="rail-brand" href="/monitor" title="Keystone Local AI">KS</a>
+              {rail_links}
+            </div>
+            <div class="rail-group rail-bottom-only">
+              <form method="post" action="/logout" style="margin:0;width:100%;display:flex;justify-content:center">
+                <input type="hidden" name="csrf_token" value="{esc(csrf_token)}"/>
+                <button type="submit" class="rail-item" title="Sign Out">
+                  <svg class="ico"><use href="#ico-logout"/></svg><span>Sign Out</span>
+                </button>
+              </form>
+            </div>
+          </aside>
+
+          <div class="unifi-stage">
+            <header class="unifi-topbar">
+              <div class="topbar-left">
+                <h1 class="page-heading">{esc(title)}</h1>
+                {org_badge}
+                <span class="{priv_cls}"><svg class="ico sm"><use href="#ico-shield"/></svg>{esc(priv_txt)}</span>
+                {mob_priv}
+              </div>
+              <div class="topbar-right">
+                <button type="button" class="search-pill" data-open-search aria-label="Search transcripts, topics, and people">
+                  <svg class="ico sm"><use href="#ico-search"/></svg>
+                  <span class="search-pill-text">Search transcripts, topics, people...</span>
+                  <span class="kbd-hint">⌘K</span>
+                </button>
+                <div class="desktop-only">{theme_switcher}</div>
+                {role_badge}
+                {maint_btn}
+                <button type="button" class="btn-ghost mobile-only" style="width:36px;height:36px;min-height:36px;padding:0;justify-content:center" data-open-mobile-menu aria-label="Workspace menu">
+                  <svg class="ico sm"><use href="#ico-more"/></svg>
+                </button>
+              </div>
+            </header>
+
+            <main class="wrap{" wide" if wide_wrap else ""}">
+              {banners}
+              {body_html}
+            </main>
+          </div>
+        </div>
+        """
+
     return f"""<!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="auto">
 <head>
 <meta charset="utf-8"/>
-<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"/>
 {csrf_meta}
-<title>{esc(title)} — Keystone Appliance Portal</title>
+{role_meta}
+<title>{esc(title)} — Keystone Local AI</title>
+<script>(function(){{try{{var t=localStorage.getItem("ks_theme")||"auto";document.documentElement.setAttribute("data-theme",t);}}catch(_e){{}}}})();</script>
 <style>
-  :root {{
-    --bg: #f1f5f9; --card: #ffffff; --ink: #0f172a; --muted: #475569;
-    --line: #cbd5e1; --brand: #1e3a8a; --brand-hover: #1d4ed8;
-    --ok-bg: #dcfce7; --ok-ink: #166534; --err-bg: #fee2e2; --err-ink: #991b1b;
-  }}
-  * {{ box-sizing: border-box; }}
-  body {{
-    margin: 0; background: var(--bg); color: var(--ink);
-    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans", sans-serif;
-  }}
-  .topbar {{
-    background: #0f172a; color: #fff; padding: 12px 22px;
-    display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
-  }}
-  .brand {{ font-weight: 700; font-size: 16px; }}
-  .brand span {{ color: #93c5fd; font-weight: 500; font-size: 12.5px; margin-left: 8px; }}
-  .nav-links {{ display: flex; gap: 6px; flex-wrap: wrap; }}
-  .nav-link {{
-    color: #cbd5e1; text-decoration: none; padding: 7px 12px; border-radius: 6px; font-weight: 600; font-size: 13px;
-  }}
-  .nav-link:hover {{ background: #1e293b; color: #fff; }}
-  .nav-link.active {{ background: #2563eb; color: #fff; }}
-  .wrap {{ max-width: 1260px; margin: 18px auto; padding: 0 18px 44px; }}
-  .card {{ background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px 20px; margin-bottom: 16px; }}
-  .card h2 {{ margin: 0 0 10px; font-size: 17px; color: var(--brand); }}
-  .card h3 {{ margin: 0 0 8px; font-size: 15px; }}
-  .alert {{ padding: 10px 14px; border-radius: 8px; margin-bottom: 14px; font-weight: 600; }}
-  .alert.ok {{ background: var(--ok-bg); color: var(--ok-ink); border: 1px solid #86efac; }}
-  .alert.err {{ background: var(--err-bg); color: var(--err-ink); border: 1px solid #fca5a5; }}
-  .row {{ display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-end; }}
-  .field {{ display: flex; flex-direction: column; gap: 4px; min-width: 160px; flex: 1; }}
-  .field label {{ font-size: 12.5px; font-weight: 600; color: #334155; }}
-  input[type=text], input[type=password], input[type=date], input[type=time], input[type=datetime-local], input[type=number], select, textarea {{
-    padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; font: inherit; background: #fff; color: var(--ink);
-  }}
-  .btn {{
-    background: var(--brand); color: #fff; border: 0; border-radius: 6px; padding: 8px 14px;
-    font-weight: 600; cursor: pointer; text-decoration: none; display: inline-block; font-size: 13px;
-  }}
-  .btn:hover {{ background: var(--brand-hover); }}
-  .btn.sec {{ background: #e2e8f0; color: #0f172a; }}
-  .btn.sec:hover {{ background: #cbd5e1; }}
-  .btn.green {{ background: #15803d; }}
-  .btn.sm {{ padding: 5px 10px; font-size: 12px; }}
-  .btn-ghost {{ background: transparent; border: 1px solid #475569; color: #e2e8f0; border-radius: 6px; padding: 6px 11px; cursor: pointer; font-size: 12.5px; }}
-  .pills {{ display: inline-flex; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; background: #fff; }}
-  .pill {{ padding: 7px 13px; text-decoration: none; color: var(--ink); background: #fff; font-weight: 600; font-size: 13px; border: 0; cursor: pointer; }}
-  .pill:hover {{ background: #f1f5f9; }}
-  .pill.active {{ background: var(--brand); color: #fff; }}
-  table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
-  th, td {{ border-bottom: 1px solid #e2e8f0; padding: 9px 10px; text-align: left; vertical-align: top; }}
-  th {{ background: #f8fafc; font-weight: 700; color: #334155; }}
-  .tag {{ display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600; margin: 1px 4px 1px 0; }}
-  .tag.on {{ background: #dcfce7; color: #166534; }}
-  .tag.off {{ background: #f1f5f9; color: #64748b; }}
-  .tag.party {{ background: #dbeafe; color: #1e40af; }}
-  .tag.speech {{ background: #d1fae5; color: #065f46; }}
-  .muted {{ color: var(--muted); font-size: 12.5px; }}
-  .exec-pre {{ white-space: pre-wrap; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 12px 14px; }}
-  .login-box {{ max-width: 440px; margin: 64px auto; }}
-  code {{ background: #f1f5f9; padding: 1px 5px; border-radius: 4px; font-size: 12px; }}
-
-  /* Interactive 3-Level Zoom Timeline Styles */
-  .sticky-zoom {{
-    position: sticky; top: 0; z-index: 20;
-    background: rgba(255, 255, 255, 0.96); backdrop-filter: blur(6px);
-    border: 1px solid var(--line); border-radius: 10px; padding: 12px 16px; margin-bottom: 16px;
-    box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06);
-  }}
-  .date-chips {{ display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }}
-  .date-chip {{
-    font-size: 12px; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--line);
-    background: #f8fafc; color: #334155; text-decoration: none; font-weight: 600;
-  }}
-  .date-chip.active {{ background: #dbeafe; border-color: #2563eb; color: #1e40af; }}
-  .cam-lane {{ border: 1px solid var(--line); border-radius: 10px; background: #fff; padding: 14px 18px; margin-bottom: 16px; }}
-  .cam-head {{ display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }}
-  .cam-title {{ font-size: 16px; font-weight: 700; color: var(--brand); }}
-  .ruler-wrap {{
-    background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 8px 10px 6px;
-    margin-bottom: 12px; user-select: none;
-  }}
-  .ruler-track {{
-    display: grid; grid-template-columns: repeat(96, 1fr); gap: 1px; height: 24px;
-    border-radius: 4px; overflow: hidden; background: #e2e8f0; cursor: zoom-in;
-  }}
-  .q-cell {{ background: #f1f5f9; transition: transform 0.08s ease, background 0.12s; position: relative; }}
-  .q-cell.has-action {{ background: #93c5fd; }}
-  .q-cell.has-speech {{ background: #059669; }}
-  .q-cell.in-focus {{ box-shadow: inset 0 0 0 2px #1e3a8a; }}
-  .q-cell:hover {{ filter: brightness(0.88); }}
-  .ruler-hours {{
-    display: grid; grid-template-columns: repeat(24, 1fr); font-size: 10.5px; color: #64748b;
-    margin-top: 4px; font-variant-numeric: tabular-nums;
-  }}
-  .tl-spine {{ position: relative; padding-left: 18px; border-left: 2px solid #cbd5e1; margin-left: 6px; display: flex; flex-direction: column; gap: 10px; }}
-  .tl-node {{
-    position: relative; border: 1px solid #e2e8f0; border-radius: 8px; padding: 11px 14px; background: #fff;
-    transition: border-color 0.12s, box-shadow 0.12s;
-  }}
-  .tl-node.clickable {{ cursor: zoom-in; }}
-  .tl-node.clickable:hover {{ border-color: #2563eb; box-shadow: 0 2px 6px rgba(37, 99, 235, 0.1); }}
-  .tl-node::before {{
-    content: ""; position: absolute; left: -24px; top: 15px; width: 10px; height: 10px;
-    border-radius: 50%; background: #2563eb; border: 2px solid #fff; box-shadow: 0 0 0 1px #2563eb;
-  }}
-  .tl-node.has-speech::before {{ background: #059669; box-shadow: 0 0 0 1px #059669; }}
-  .tl-node-head {{ display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 5px; }}
-  .tl-time {{ font-weight: 700; font-size: 14px; color: #0f172a; font-variant-numeric: tabular-nums; }}
-  .tl-topics {{ margin: 4px 0 0; padding-left: 18px; }}
-  .tl-topics li {{ margin-bottom: 2px; }}
-  .tl-hint {{ font-size: 11.5px; color: #2563eb; font-weight: 600; }}
-  .raw-line {{
-    display: flex; gap: 10px; align-items: baseline; padding: 6px 10px; border-radius: 6px;
-    font-size: 13.5px; border-left: 3px solid #cbd5e1; background: #f8fafc;
-  }}
-  .raw-line.speech {{ background: #ecfdf5; border-left-color: #059669; }}
-  .raw-line.action {{ background: #f8fafc; border-left-color: #64748b; color: #334155; font-size: 12.5px; }}
-  .raw-ts {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: #475569; flex-shrink: 0; }}
-  .focus-bar {{
-    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
-    background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 6px; padding: 6px 10px; margin-bottom: 10px; font-size: 12.5px;
-  }}
+{_BASE_LAYOUT_CSS}
 {wc_lib.CONSOLE_EXTRA_CSS}
 </style>
 </head>
 <body>
-{nav_html}
-<main class="wrap{" wide" if wide_wrap else ""}">
-  {banners}
-  {body_html}
-</main>
-{wc_lib.CONSOLE_GLOBAL_MODAL_AND_JS if authenticated else ""}
+{wc_lib.APPLE_UNIFI_SVG_SPRITE}
+{wc_lib.CONSOLE_GLOBAL_MODAL_AND_JS if authenticated else """<script>
+(function(){
+  function sync(m){document.querySelectorAll("[data-set-theme]").forEach(b=>b.classList.toggle("active",b.getAttribute("data-set-theme")===m));}
+  function setTheme(m){localStorage.setItem("ks_theme",m);document.documentElement.setAttribute("data-theme",m);sync(m);}
+  document.addEventListener("click",function(e){var b=e.target.closest&&e.target.closest("[data-set-theme]");if(b)setTheme(b.getAttribute("data-set-theme"));});
+  document.addEventListener("DOMContentLoaded",function(){setTheme(localStorage.getItem("ks_theme")||"auto");});
+})();
+</script>"""}
+{shell_body}
 </body>
 </html>
 """
+
+
+def _reports_subnav_html(active_sub: str) -> str:
+    items = [
+        ("daily", "/daily", "Daily Digests"),
+        ("adhoc", "/adhoc", "Session & Participant Copies"),
+        ("live", "/live", "Participants & Room Notes"),
+    ]
+    pills = "".join(
+        f'<a class="pill{" active" if k == active_sub else ""}" href="{href}">{html.escape(lbl)}</a>'
+        for k, href, lbl in items
+    )
+    return f'<div style="margin-bottom:14px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px"><div class="pills">{pills}</div></div>'
 
 
 class InterviewPortalApp:
@@ -339,10 +401,14 @@ class InterviewPortalApp:
         self._stop_event = threading.Event()
         self._scheduler_thread: threading.Thread | None = None
 
-    def default_landing_route(self) -> str:
+    def is_setup_completed(self) -> bool:
         with contextlib.suppress(Exception):
-            if not cfg_lib.load_appliance_meta(self.console.paths).setup_completed:
-                return "/wizard"
+            return bool(cfg_lib.load_appliance_meta(self.console.paths).setup_completed)
+        return False
+
+    def default_landing_route(self, role: str = "admin") -> str:
+        if role == "admin" and not self.is_setup_completed():
+            return "/wizard"
         return "/monitor"
 
     def reinit_store_after_factory_reset(self) -> None:
@@ -383,17 +449,20 @@ class InterviewPortalApp:
         while not self._stop_event.wait(30.0):
             try:
                 st = self.store.get_settings()
+                eff_lang = st.get("default_summary_lang", "en")
+                if eff_lang not in iv_lib.SUMMARY_LANGUAGES:
+                    eff_lang = "en"
                 cur_ms = iv_lib.now_ms()
                 cur_15m_boundary = iv_lib.floor_slot_ms(cur_ms, iv_lib.SLOT_15M_MS)
 
                 if st.get("rollup_auto_enabled", "1") == "1" and cur_15m_boundary != last_checked_15m_slot:
                     stats = iv_lib.run_periodic_rollups(
-                        self.store, lookback_hours=6, up_to_ms=cur_ms, summary_lang="en", llm_fn=self.llm_fn
+                        self.store, lookback_hours=6, up_to_ms=cur_ms, summary_lang=eff_lang, llm_fn=self.llm_fn
                     )
                     last_checked_15m_slot = cur_15m_boundary
                     if stats["slots_15m"] or stats["slots_1h"]:
-                        LOG.info("Periodic English summary rollup: %d x 15m slots -> %d x 1h rollups",
-                                 stats["slots_15m"], stats["slots_1h"])
+                        LOG.info("Periodic summary rollup (%s): %d x 15m slots -> %d x 1h rollups",
+                                 eff_lang, stats["slots_15m"], stats["slots_1h"])
 
                 if st.get("daily_auto_enabled", "1") != "1":
                     continue
@@ -401,11 +470,12 @@ class InterviewPortalApp:
                 now_local = dt.datetime.now().astimezone()
                 today = now_local.strftime("%Y-%m-%d")
                 if now_local.strftime("%H:%M") >= target_hhmm and st.get("last_daily_run_date") != today:
-                    LOG.info("Generating scheduled daily 15-min & 1-hour English management reports for %s", today)
+                    self.store.prune_expired_records()
+                    LOG.info("Generating scheduled daily 15-min & 1-hour management reports for %s", today)
                     for bucket in (60, 15):
                         iv_lib.generate_daily_report(
                             self.store, date_str=today, bucket_minutes=bucket, camera_id="ALL",
-                            summary_lang="en", llm_fn=self.llm_fn,
+                            summary_lang=eff_lang, llm_fn=self.llm_fn,
                         )
                         for cam in iv_lib.discover_cameras(self.store):
                             if cam["enabled"] and (cam["transcript_count"] > 0 or cam["event_count"] > 0):
@@ -414,7 +484,7 @@ class InterviewPortalApp:
                                     date_str=today,
                                     bucket_minutes=bucket,
                                     camera_id=str(cam["camera_id"]),
-                                    summary_lang="en",
+                                    summary_lang=eff_lang,
                                     llm_fn=self.llm_fn,
                                 )
                     self.store.set_settings({"last_daily_run_date": today})
@@ -428,18 +498,36 @@ _TIMELINE_JS = r"""
   if (!rawEl) return;
   const DATA = JSON.parse(rawEl.textContent);
   const container = document.getElementById("camera-lanes");
-  const globalSlider = document.getElementById("global-zoom-slider");
+  const sidebarList = document.getElementById("tl-cam-list");
+  const sidebarSearch = document.getElementById("tl-cam-search");
+  const dayFilterInput = document.getElementById("tl-day-filter");
   const globalPills = document.querySelectorAll("[data-global-zoom]");
   const hideIdleChk = document.getElementById("hide-idle-cams");
   const rawSpeechOnlyChk = document.getElementById("raw-speech-only");
 
-  const LEVEL_NAMES = {1: "Hourly", 2: "15-Min", 3: "Raw Script"};
-  // Per-camera state: { zoom: 1|2|3, focusHour: null|0..23, focusQuarter: null|0..95 }
+  const LEVEL_NAMES = {1: "Hourly", 2: "15-Min", 3: "Verbatim"};
   const camState = {};
   let globalZoom = 1;
+  let activeSidebarCam = "ALL";
+  let showQuietInSidebar = false;
+
+  const urlParams = new URLSearchParams(window.location.search);
+  const initZoom = Number(urlParams.get("zoom") || 0);
+  const initHour = urlParams.get("hour") !== null ? Number(urlParams.get("hour")) : null;
+  const initQuarter = urlParams.get("quarter") !== null ? Number(urlParams.get("quarter")) : null;
+  const initQuery = urlParams.get("q") || "";
+  if (dayFilterInput && initQuery) dayFilterInput.value = initQuery;
 
   for (const cam of DATA.cameras) {
-    camState[cam.camera_id] = { zoom: 1, focusHour: null, focusQuarter: null };
+    camState[cam.camera_id] = {
+      zoom: initZoom >= 1 && initZoom <= 3 ? initZoom : 1,
+      focusHour: initHour,
+      focusQuarter: initZoom === 3 ? initQuarter : null
+    };
+  }
+  if (initZoom >= 1 && initZoom <= 3) {
+    globalZoom = initZoom;
+    globalPills.forEach(btn => btn.classList.toggle("active", Number(btn.dataset.globalZoom) === globalZoom));
   }
 
   function esc(s) {
@@ -450,41 +538,95 @@ _TIMELINE_JS = r"""
 
   function pad2(n) { return String(n).padStart(2, "0"); }
 
-  function quarterRangeLabel(q) {
+  function quarterRange(q) {
     const h = Math.floor(q / 4), m = (q % 4) * 15;
     const endMin = m + 15;
     const eh = endMin === 60 ? h + 1 : h;
     const em = endMin === 60 ? 0 : endMin;
-    return pad2(h) + ":" + pad2(m) + " – " + pad2(eh) + ":" + pad2(em);
+    return {
+      start: pad2(h) + ":" + pad2(m),
+      end: eh >= 24 ? "23:59" : (pad2(eh) + ":" + pad2(em)),
+      label: pad2(h) + ":" + pad2(m) + " – " + pad2(eh) + ":" + pad2(em)
+    };
   }
 
-  function hourRangeLabel(h) {
-    return pad2(h) + ":00 – " + pad2(h + 1) + ":00";
+  function hourRange(h) {
+    return {
+      start: pad2(h) + ":00",
+      end: h >= 23 ? "23:59" : (pad2(h + 1) + ":00"),
+      label: pad2(h) + ":00 – " + pad2(h + 1) + ":00"
+    };
   }
 
-  function adhocUrlFor(cam, st) {
-    let startHHMM = "00:00", endHHMM = "23:59";
-    if (st.focusQuarter !== null) {
-      const h = Math.floor(st.focusQuarter / 4), m = (st.focusQuarter % 4) * 15;
-      const endTotal = h * 60 + m + 15;
-      startHHMM = pad2(h) + ":" + pad2(m);
-      endHHMM = endTotal >= 1440 ? "23:59" : (pad2(Math.floor(endTotal / 60)) + ":" + pad2(endTotal % 60));
-    } else if (st.focusHour !== null) {
-      startHHMM = pad2(st.focusHour) + ":00";
-      endHHMM = st.focusHour >= 23 ? "23:59" : (pad2(st.focusHour + 1) + ":00");
-    }
+  function adhocUrlFor(cam, startHHMM, endHHMM, zoomLvl) {
     const params = new URLSearchParams({
       camera: cam.camera_id,
       start_dt: DATA.date + "T" + startHHMM,
       end_dt: DATA.date + "T" + endHHMM,
-      bucket: st.zoom === 1 ? "60" : (st.zoom === 2 ? "15" : "0")
+      bucket: zoomLvl === 1 ? "60" : (zoomLvl === 2 ? "15" : "0")
     });
     return "/adhoc?" + params.toString();
   }
 
+  // Inline Multi-Date Participant & Consent Note Modals
+  function promptTagParty(cam, startHHMM, endHHMM) {
+    KSConsole.openConfirm({
+      title: "Tag Participant · " + cam.room_name + " (" + DATA.date + ")",
+      html:
+        '<div class="form-grid" style="margin-bottom:0">' +
+          '<div class="field"><label>Participant Name</label><input type="text" id="inl-p-name" placeholder="e.g. Mr. Chan" required/></div>' +
+          '<div class="field"><label>Role / Organization (Optional)</label><input type="text" id="inl-p-role" placeholder="e.g. Client"/></div>' +
+          '<div class="field"><label>From</label><input type="time" id="inl-p-start" value="' + esc(startHHMM) + '"/></div>' +
+          '<div class="field"><label>Until</label><input type="time" id="inl-p-end" value="' + esc(endHHMM) + '"/></div>' +
+        '</div>',
+      confirmLabel: "Save Participant",
+      onConfirm: async (showErr) => {
+        const nm = (document.getElementById("inl-p-name").value || "").trim();
+        if (!nm) { showErr("Enter a participant name."); return; }
+        const r = await KSConsole.apiJson("/api/timeline/tag-party", {
+          method: "POST",
+          json: {
+            camera: cam.camera_id,
+            date: DATA.date,
+            display_name: nm,
+            role_note: document.getElementById("inl-p-role").value.trim(),
+            start_time: document.getElementById("inl-p-start").value,
+            end_time: document.getElementById("inl-p-end").value
+          }
+        });
+        if (!r.ok) { showErr(r.data.error || "Could not save participant."); return; }
+        window.location.reload();
+      }
+    });
+  }
+
+  function promptAddNote(cam, startHHMM) {
+    KSConsole.openConfirm({
+      title: "Add Room Consent / Session Note · " + cam.room_name,
+      html:
+        '<div class="field" style="margin-bottom:10px"><label>Time on ' + esc(DATA.date) + '</label><input type="time" id="inl-n-time" value="' + esc(startHHMM) + '"/></div>' +
+        '<div class="field"><label>Consent or Session Note</label><input type="text" id="inl-n-text" placeholder="e.g. All parties confirmed recording consent"/></div>',
+      confirmLabel: "Save Note",
+      onConfirm: async (showErr) => {
+        const txt = (document.getElementById("inl-n-text").value || "").trim();
+        if (!txt) { showErr("Enter a note."); return; }
+        const r = await KSConsole.apiJson("/api/timeline/add-note", {
+          method: "POST",
+          json: {
+            camera: cam.camera_id,
+            date: DATA.date,
+            clock_time: document.getElementById("inl-n-time").value,
+            note_text: txt
+          }
+        });
+        if (!r.ok) { showErr(r.data.error || "Could not save note."); return; }
+        window.location.reload();
+      }
+    });
+  }
+
   function setGlobalZoom(z) {
     globalZoom = Math.max(1, Math.min(3, Number(z) || 1));
-    if (globalSlider) globalSlider.value = String(globalZoom);
     globalPills.forEach(btn => {
       btn.classList.toggle("active", Number(btn.dataset.globalZoom) === globalZoom);
     });
@@ -522,6 +664,62 @@ _TIMELINE_JS = r"""
     renderAll();
   }
 
+  function matchesDayFilter(textBlob) {
+    const q = (dayFilterInput ? dayFilterInput.value : "").trim().toLowerCase();
+    if (!q) return true;
+    const hay = String(textBlob || "").toLowerCase();
+    const toks = q.split(/\s+/).filter(Boolean);
+    return toks.every(t => hay.includes(t));
+  }
+
+  function renderSidebar() {
+    if (!sidebarList) return;
+    const sq = (sidebarSearch ? sidebarSearch.value : "").trim().toLowerCase();
+    const hasAnyActive = DATA.cameras.some(c => c.day_speech_count > 0 || c.day_action_count > 0);
+    const hideQuiet = Boolean(hideIdleChk && hideIdleChk.checked && hasAnyActive && !sq && !showQuietInSidebar);
+    const activeCount = DATA.cameras.filter(c => c.day_speech_count > 0 || c.day_action_count > 0).length;
+    const totalSp = DATA.cameras.reduce((s, c) => s + Number(c.day_speech_count || 0), 0);
+    let hiddenQuietCount = 0;
+
+    let html = '<button type="button" class="tl-cam-btn' + (activeSidebarCam === "ALL" ? ' active' : '') + '" data-scam="ALL">' +
+      '<span>' + (hideQuiet ? ('Active Rooms (' + activeCount + ')') : ('All Rooms (' + DATA.cameras.length + ')')) + '</span>' +
+      '<span class="badge ' + (totalSp > 0 ? 'ok' : 'muted') + ' num">' + totalSp + '</span></button>';
+    for (const c of DATA.cameras) {
+      if (sq && !(c.room_name.toLowerCase().includes(sq) || c.camera_id.toLowerCase().includes(sq))) continue;
+      const cnt = Number(c.day_speech_count || 0);
+      const actCnt = Number(c.day_action_count || 0);
+      if (hideQuiet && cnt === 0 && actCnt === 0 && activeSidebarCam !== c.camera_id) {
+        hiddenQuietCount++;
+        continue;
+      }
+      html += '<button type="button" class="tl-cam-btn' + (activeSidebarCam === c.camera_id ? ' active' : '') + '" data-scam="' + esc(c.camera_id) + '">' +
+        '<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(c.room_name) + '</span>' +
+        '<span class="badge ' + (cnt > 0 ? 'ok' : 'muted') + ' num">' + (cnt > 0 ? cnt : actCnt) + '</span></button>';
+    }
+    if (hiddenQuietCount > 0) {
+      html += '<button type="button" class="btn-ghost" id="tl-toggle-quiet" style="width:100%;justify-content:center;margin-top:6px;font-size:12px">' +
+        'Show ' + hiddenQuietCount + ' quiet room' + (hiddenQuietCount === 1 ? '' : 's') + '</button>';
+    } else if (showQuietInSidebar && hideIdleChk && hideIdleChk.checked && hasAnyActive) {
+      html += '<button type="button" class="btn-ghost" id="tl-toggle-quiet" style="width:100%;justify-content:center;margin-top:6px;font-size:12px">' +
+        'Hide quiet rooms</button>';
+    }
+    sidebarList.innerHTML = html;
+    sidebarList.querySelectorAll("[data-scam]").forEach(btn => {
+      btn.onclick = () => {
+        activeSidebarCam = btn.dataset.scam;
+        renderSidebar();
+        renderAll();
+      };
+    });
+    const tq = document.getElementById("tl-toggle-quiet");
+    if (tq) {
+      tq.onclick = () => {
+        showQuietInSidebar = !showQuietInSidebar;
+        renderSidebar();
+      };
+    }
+  }
+
   function renderCameraLane(cam) {
     const st = camState[cam.camera_id];
     const qMap = {};
@@ -529,19 +727,18 @@ _TIMELINE_JS = r"""
       qMap[s15.quarter_index] = s15;
     }
 
-    // 1. 96-quarter (24h) visual ruler
+    // 1. 38px Touch-Friendly 24h Scrubber
     let cellsHtml = "";
     for (let q = 0; q < 96; q++) {
       const slot = qMap[q];
       const h = Math.floor(q / 4);
       let cls = "q-cell";
-      if (slot) {
-        cls += slot.transcript_count > 0 ? " has-speech" : " has-action";
-      }
+      if (slot) cls += slot.transcript_count > 0 ? " has-speech" : " has-action";
       const inFocus = (st.focusQuarter !== null && st.focusQuarter === q) ||
                       (st.focusQuarter === null && st.focusHour !== null && st.focusHour === h);
       if (inFocus) cls += " in-focus";
-      const tip = quarterRangeLabel(q) + (slot ? (" · " + slot.transcript_count + " speech, " + slot.event_count + " actions") : " · idle");
+      const qr = quarterRange(q);
+      const tip = qr.label + (slot ? (" · " + slot.transcript_count + " speech, " + slot.event_count + " activity") : "");
       cellsHtml += '<div class="' + cls + '" data-q="' + q + '" title="' + esc(tip) + '"></div>';
     }
     let hoursLabels = "";
@@ -549,61 +746,78 @@ _TIMELINE_JS = r"""
       hoursLabels += "<span>" + (h % 2 === 0 ? pad2(h) : "") + "</span>";
     }
 
-    // 2. Focus breadcrumb bar when zoomed or filtered
+    // 2. Focus breadcrumb bar
+    let curStart = "00:00", curEnd = "23:59";
+    if (st.focusQuarter !== null) { const r = quarterRange(st.focusQuarter); curStart = r.start; curEnd = r.end; }
+    else if (st.focusHour !== null) { const r = hourRange(st.focusHour); curStart = r.start; curEnd = r.end; }
+
     let focusHtml = "";
     if (st.zoom > 1 || st.focusHour !== null || st.focusQuarter !== null) {
       let scopeTxt = "Full 24h Day";
-      if (st.focusQuarter !== null) scopeTxt = quarterRangeLabel(st.focusQuarter) + " (15-Min Window)";
-      else if (st.focusHour !== null) scopeTxt = hourRangeLabel(st.focusHour) + " (1-Hour Window)";
+      if (st.focusQuarter !== null) scopeTxt = quarterRange(st.focusQuarter).label + " (15-Min)";
+      else if (st.focusHour !== null) scopeTxt = hourRange(st.focusHour).label + " (1-Hour)";
       focusHtml = '<div class="focus-bar">' +
-        '<strong>View: ' + esc(LEVEL_NAMES[st.zoom]) + '</strong> · <span>Scope: ' + esc(scopeTxt) + '</span>' +
+        '<strong>' + esc(LEVEL_NAMES[st.zoom]) + '</strong> · <span>' + esc(scopeTxt) + '</span>' +
         '<span style="flex:1"></span>' +
-        (st.zoom > 1 ? '<button type="button" class="btn sec sm" data-act="zoom-out">← Zoom Out (' + esc(LEVEL_NAMES[st.zoom - 1]) + ')</button>' : '') +
-        ((st.focusHour !== null || st.focusQuarter !== null) ? '<button type="button" class="btn sec sm" data-act="clear-focus">Show All 24h</button>' : '') +
-        '<a class="btn sm" href="' + esc(adhocUrlFor(cam, st)) + '">Export Copy for Window</a>' +
-        '</div>';
+        (st.zoom > 1 ? '<button type="button" class="btn sec sm" data-act="zoom-out">← ' + esc(LEVEL_NAMES[st.zoom - 1]) + '</button>' : '') +
+        ((st.focusHour !== null || st.focusQuarter !== null) ? '<button type="button" class="btn sec sm" data-act="clear-focus">All 24h</button>' : '') +
+        '<a class="btn sm" href="' + esc(adhocUrlFor(cam, curStart, curEnd, st.zoom)) + '">Session Copy</a>' +
+      '</div>';
     }
 
-    // 3. Render content according to semantic zoom level (1 = Hourly, 2 = 15-Min, 3 = Raw Script)
+    // 3. Semantic Zoom Body (1 = Hourly, 2 = 15-Min, 3 = Verbatim / Raw Script)
     let bodyHtml = "";
     if (st.zoom === 1) {
-      if (!cam.hourly.length) {
-        bodyHtml = '<div class="muted">No conversations or room actions recorded on this date.</div>';
+      const hrs = cam.hourly.filter(h => matchesDayFilter((h.topics || []).join(" ") + " " + (h.parties || []).join(" ") + " " + (h.actions_summary || "")));
+      if (!hrs.length) {
+        bodyHtml = '<div class="muted">No conversations or room activity recorded for this filter.</div>';
       } else {
-        bodyHtml = '<div class="tl-spine">' + cam.hourly.map(h => {
+        bodyHtml = '<div class="tl-spine">' + hrs.map(h => {
+          const hr = hourRange(h.hour_index);
           const parties = (h.parties || []).map(p => '<span class="tag party">' + esc(p) + '</span>').join("");
           const topics = (h.topics || []).map(t => "<li>" + esc(t) + "</li>").join("");
           const spBadge = h.transcript_count > 0
             ? '<span class="tag speech">' + h.transcript_count + ' speech</span>'
-            : '<span class="tag off">' + h.event_count + ' actions</span>';
-          return '<div class="tl-node clickable' + (h.transcript_count > 0 ? ' has-speech' : '') + '" data-drill-hour="' + h.hour_index + '">' +
+            : '<span class="tag off">' + h.event_count + ' activity</span>';
+          return '<div class="tl-node clickable' + (h.transcript_count > 0 ? ' has-speech' : '') + '" tabindex="0" role="button" data-drill-hour="' + h.hour_index + '">' +
             '<div class="tl-node-head">' +
-              '<div><span class="tl-time">' + esc(h.slot_label) + '</span> ' + spBadge +
-              ' <span class="muted">(' + h.active_15m_slots + '/4 active 15m slots)</span> ' + parties + '</div>' +
-              '<span class="tl-hint">Click or Zoom In (+) for 15-Min →</span>' +
+              '<div><span class="tl-time">' + esc(h.slot_label) + '</span> ' + spBadge + ' ' + parties + '</div>' +
+              '<div class="row" style="gap:6px;align-items:center">' +
+                '<button type="button" class="btn-ghost" style="min-height:28px;padding:2px 8px;font-size:11.5px" data-tag-start="' + hr.start + '" data-tag-end="' + hr.end + '">+ Tag</button>' +
+                '<a class="btn sec sm" data-no-drill href="' + esc(adhocUrlFor(cam, hr.start, hr.end, 1)) + '">Session Copy</a>' +
+                '<span class="tl-hint">15-Min →</span>' +
+              '</div>' +
             '</div>' +
-            '<div class="muted">Actions: ' + esc(h.actions_summary || "—") + '</div>' +
+            (h.actions_summary ? '<div class="muted">Room activity: ' + esc(h.actions_summary) + '</div>' : '') +
             (topics ? '<ul class="tl-topics">' + topics + '</ul>' : '') +
           '</div>';
         }).join("") + '</div>';
       }
     } else if (st.zoom === 2) {
-      const list15 = cam.slots_15m.filter(s => st.focusHour === null || s.hour_index === st.focusHour);
+      const list15 = cam.slots_15m.filter(s =>
+        (st.focusHour === null || s.hour_index === st.focusHour) &&
+        matchesDayFilter((s.topics || []).join(" ") + " " + (s.parties || []).join(" ") + " " + (s.actions_summary || ""))
+      );
       if (!list15.length) {
-        bodyHtml = '<div class="muted">No 15-minute activity in this window. Click "Show All 24h" or another green/blue bar on the ruler above.</div>';
+        bodyHtml = '<div class="muted">No 15-minute activity in this window. Click "All 24h" or another colored slot on the 24h bar above.</div>';
       } else {
         bodyHtml = '<div class="tl-spine">' + list15.map(s => {
+          const qr = quarterRange(s.quarter_index);
           const parties = (s.parties || []).map(p => '<span class="tag party">' + esc(p) + '</span>').join("");
           const topics = (s.topics || []).map(t => "<li>" + esc(t) + "</li>").join("");
           const spBadge = s.transcript_count > 0
             ? '<span class="tag speech">' + s.transcript_count + ' speech</span>'
-            : '<span class="tag off">' + s.event_count + ' actions</span>';
-          return '<div class="tl-node clickable' + (s.transcript_count > 0 ? ' has-speech' : '') + '" data-drill-quarter="' + s.quarter_index + '">' +
+            : '<span class="tag off">' + s.event_count + ' activity</span>';
+          return '<div class="tl-node clickable' + (s.transcript_count > 0 ? ' has-speech' : '') + '" tabindex="0" role="button" data-drill-quarter="' + s.quarter_index + '">' +
             '<div class="tl-node-head">' +
               '<div><span class="tl-time">' + esc(s.slot_label) + '</span> ' + spBadge + ' ' + parties + '</div>' +
-              '<span class="tl-hint">Click or Zoom In (+) for Raw Script →</span>' +
+              '<div class="row" style="gap:6px;align-items:center">' +
+                '<button type="button" class="btn-ghost" style="min-height:28px;padding:2px 8px;font-size:11.5px" data-tag-start="' + qr.start + '" data-tag-end="' + qr.end + '">+ Tag</button>' +
+                '<a class="btn sec sm" data-no-drill href="' + esc(adhocUrlFor(cam, qr.start, qr.end, 2)) + '">Session Copy</a>' +
+                '<span class="tl-hint">Verbatim →</span>' +
+              '</div>' +
             '</div>' +
-            '<div class="muted">Actions: ' + esc(s.actions_summary || "—") + '</div>' +
+            (s.actions_summary ? '<div class="muted">Room activity: ' + esc(s.actions_summary) + '</div>' : '') +
             (topics ? '<ul class="tl-topics">' + topics + '</ul>' : '') +
           '</div>';
         }).join("") + '</div>';
@@ -612,14 +826,14 @@ _TIMELINE_JS = r"""
       const speechOnly = rawSpeechOnlyChk && rawSpeechOnlyChk.checked;
       const lines = cam.raw_script.filter(item => {
         if (speechOnly && item.entry_type !== "speech") return false;
-        if (st.focusQuarter !== null) return item.quarter_index === st.focusQuarter;
-        if (st.focusHour !== null) return item.hour_index === st.focusHour;
-        return true;
+        if (st.focusQuarter !== null && item.quarter_index !== st.focusQuarter) return false;
+        if (st.focusQuarter === null && st.focusHour !== null && item.hour_index !== st.focusHour) return false;
+        return matchesDayFilter((item.text || "") + " " + (item.speaker || "") + " " + (item.parties || []).join(" "));
       });
       if (!lines.length) {
-        bodyHtml = '<div class="muted">No raw ' + (speechOnly ? 'speech transcripts' : 'script entries') + ' in this zoomed window.</div>';
+        bodyHtml = '<div class="muted">No ' + (speechOnly ? 'speech segments' : 'verbatim entries') + ' matched in this window.</div>';
       } else {
-        bodyHtml = '<div style="display:flex;flex-direction:column;gap:6px;max-height:520px;overflow-y:auto;padding-right:4px">' +
+        bodyHtml = '<div style="display:flex;flex-direction:column;gap:6px;max-height:540px;overflow-y:auto;padding-right:4px">' +
           lines.map(item => {
             if (item.entry_type === "speech") {
               const langBadge = item.language ? '<span class="tag speech">' + esc(item.language) + '</span> ' : '<span class="tag speech">Speech</span> ';
@@ -637,29 +851,29 @@ _TIMELINE_JS = r"""
     lane.dataset.cid = cam.camera_id;
     lane.innerHTML =
       '<div class="cam-head">' +
-        '<div>' +
+        '<div title="Device ID: ' + esc(cam.camera_id) + '">' +
           '<span class="cam-title">' + esc(cam.room_name) + '</span> ' +
-          '<code>' + esc(cam.camera_id) + '</code> ' +
           (cam.day_speech_count > 0 ? '<span class="tag speech">' + cam.day_speech_count + ' speech</span>' : '') +
-          (cam.day_action_count > 0 ? '<span class="tag off">' + cam.day_action_count + ' actions</span>' : '') +
+          (cam.day_action_count > 0 ? '<span class="tag off">' + cam.day_action_count + ' activity</span>' : '') +
         '</div>' +
-        '<div class="row" style="align-items:center">' +
+        '<div class="row" style="align-items:center;gap:6px">' +
+          '<button type="button" class="btn sec sm" data-lane-party>+ Participants</button>' +
+          '<button type="button" class="btn sec sm" data-lane-note>+ Note</button>' +
           '<div class="pills">' +
-            '<button type="button" class="pill' + (st.zoom === 1 ? ' active' : '') + '" data-cam-zoom="1">1 · Hourly</button>' +
-            '<button type="button" class="pill' + (st.zoom === 2 ? ' active' : '') + '" data-cam-zoom="2">2 · 15-Min</button>' +
-            '<button type="button" class="pill' + (st.zoom === 3 ? ' active' : '') + '" data-cam-zoom="3">3 · Raw Script</button>' +
+            '<button type="button" class="pill' + (st.zoom === 1 ? ' active' : '') + '" data-cam-zoom="1">Hourly</button>' +
+            '<button type="button" class="pill' + (st.zoom === 2 ? ' active' : '') + '" data-cam-zoom="2">15-Min</button>' +
+            '<button type="button" class="pill' + (st.zoom === 3 ? ' active' : '') + '" data-cam-zoom="3">Verbatim</button>' +
           '</div>' +
-          '<a class="btn sec sm" href="' + esc(adhocUrlFor(cam, st)) + '">Ad-Hoc Report</a>' +
+          '<a class="btn sm" href="' + esc(adhocUrlFor(cam, curStart, curEnd, st.zoom)) + '">Session Copy</a>' +
         '</div>' +
       '</div>' +
-      '<div class="ruler-wrap" title="Scroll mouse wheel over this 24h bar (or click any slot) to zoom: Hourly → 15-Min → Raw Script">' +
+      '<div class="ruler-wrap" title="Click any 15-minute slot to drill in (or hold Ctrl / ⌘ + Scroll to zoom)">' +
         '<div class="ruler-track">' + cellsHtml + '</div>' +
         '<div class="ruler-hours">' + hoursLabels + '</div>' +
       '</div>' +
       focusHtml +
       bodyHtml;
 
-    // Bind per-lane events
     lane.querySelectorAll("[data-cam-zoom]").forEach(btn => {
       btn.addEventListener("click", () => zoomCamera(cam.camera_id, Number(btn.dataset.camZoom), st.focusHour, st.focusQuarter));
     });
@@ -668,11 +882,38 @@ _TIMELINE_JS = r"""
     const btnClear = lane.querySelector("[data-act='clear-focus']");
     if (btnClear) btnClear.addEventListener("click", () => { st.focusHour = null; st.focusQuarter = null; renderAll(); });
 
+    lane.querySelector("[data-lane-party]").onclick = () => promptTagParty(cam, curStart === "00:00" ? "09:00" : curStart, curEnd === "23:59" ? "10:00" : curEnd);
+    lane.querySelector("[data-lane-note]").onclick = () => promptAddNote(cam, curStart === "00:00" ? "09:00" : curStart);
+
+    lane.querySelectorAll("[data-tag-start]").forEach(btn => {
+      btn.addEventListener("click", ev => {
+        ev.stopPropagation();
+        promptTagParty(cam, btn.dataset.tagStart, btn.dataset.tagEnd);
+      });
+    });
+    lane.querySelectorAll("[data-note-time]").forEach(btn => {
+      btn.addEventListener("click", ev => {
+        ev.stopPropagation();
+        promptAddNote(cam, btn.dataset.noteTime);
+      });
+    });
+    lane.querySelectorAll("[data-no-drill]").forEach(a => {
+      a.addEventListener("click", ev => ev.stopPropagation());
+    });
+
     lane.querySelectorAll("[data-drill-hour]").forEach(el => {
-      el.addEventListener("click", () => zoomCamera(cam.camera_id, 2, Number(el.dataset.drillHour), null));
+      const go = () => zoomCamera(cam.camera_id, 2, Number(el.dataset.drillHour), null);
+      el.addEventListener("click", go);
+      el.addEventListener("keydown", ev => {
+        if ((ev.key === "Enter" || ev.key === " ") && ev.target === el) { ev.preventDefault(); go(); }
+      });
     });
     lane.querySelectorAll("[data-drill-quarter]").forEach(el => {
-      el.addEventListener("click", () => zoomCamera(cam.camera_id, 3, Math.floor(Number(el.dataset.drillQuarter) / 4), Number(el.dataset.drillQuarter)));
+      const go = () => zoomCamera(cam.camera_id, 3, Math.floor(Number(el.dataset.drillQuarter) / 4), Number(el.dataset.drillQuarter));
+      el.addEventListener("click", go);
+      el.addEventListener("keydown", ev => {
+        if ((ev.key === "Enter" || ev.key === " ") && ev.target === el) { ev.preventDefault(); go(); }
+      });
     });
 
     const ruler = lane.querySelector(".ruler-wrap");
@@ -685,10 +926,10 @@ _TIMELINE_JS = r"""
       });
     });
 
-    // Smooth Mouse-Wheel Semantic Zoom directly on the 24h timeline bar (or Ctrl+Wheel anywhere on the card)
+    // Trackpad-safe zoom: ONLY zoom on Ctrl/Cmd + Wheel so two-finger vertical page scrolling never hijacks
     let lastWheel = 0;
-    const handleWheel = (ev, fromRuler) => {
-      if (!fromRuler && !ev.ctrlKey) return;
+    lane.addEventListener("wheel", ev => {
+      if (!ev.ctrlKey && !ev.metaKey) return;
       ev.preventDefault();
       const now = Date.now();
       if (now - lastWheel < 140) return;
@@ -703,9 +944,7 @@ _TIMELINE_JS = r"""
         const nz = Math.max(1, st.zoom - 1);
         zoomCamera(cam.camera_id, nz, nz === 2 ? anchorH : null, null);
       }
-    };
-    ruler.addEventListener("wheel", ev => handleWheel(ev, true), { passive: false });
-    lane.addEventListener("wheel", ev => handleWheel(ev, false), { passive: false });
+    }, { passive: false });
 
     return lane;
   }
@@ -713,31 +952,28 @@ _TIMELINE_JS = r"""
   function renderAll() {
     container.innerHTML = "";
     const hasAnyActive = DATA.cameras.some(c => c.day_speech_count > 0 || c.day_action_count > 0);
-    const hideIdle = hideIdleChk && hideIdleChk.checked && hasAnyActive;
+    const hideIdle = hideIdleChk && hideIdleChk.checked && hasAnyActive && activeSidebarCam === "ALL";
     let shown = 0;
     for (const cam of DATA.cameras) {
+      if (activeSidebarCam !== "ALL" && cam.camera_id !== activeSidebarCam) continue;
       if (hideIdle && cam.day_speech_count === 0 && cam.day_action_count === 0) continue;
       container.appendChild(renderCameraLane(cam));
       shown++;
     }
     if (shown === 0) {
-      container.innerHTML = '<div class="card"><p class="muted">No cameras matched the current filter on ' + esc(DATA.date) + '.</p></div>';
+      container.innerHTML = '<div class="card"><p class="muted">No rooms matched the active filter on ' + esc(DATA.date) + '.</p></div>';
     }
   }
 
-  if (globalSlider) {
-    globalSlider.addEventListener("input", () => setGlobalZoom(Number(globalSlider.value)));
-  }
   globalPills.forEach(btn => {
     btn.addEventListener("click", () => setGlobalZoom(Number(btn.dataset.globalZoom)));
   });
-  const btnMinus = document.getElementById("zoom-minus");
-  const btnPlus = document.getElementById("zoom-plus");
-  if (btnMinus) btnMinus.addEventListener("click", () => setGlobalZoom(globalZoom - 1));
-  if (btnPlus) btnPlus.addEventListener("click", () => setGlobalZoom(globalZoom + 1));
-  if (hideIdleChk) hideIdleChk.addEventListener("change", renderAll);
+  if (hideIdleChk) hideIdleChk.addEventListener("change", () => { showQuietInSidebar = false; renderSidebar(); renderAll(); });
   if (rawSpeechOnlyChk) rawSpeechOnlyChk.addEventListener("change", renderAll);
+  if (dayFilterInput) dayFilterInput.addEventListener("input", renderAll);
+  if (sidebarSearch) sidebarSearch.addEventListener("input", renderSidebar);
 
+  renderSidebar();
   renderAll();
 })();
 """
@@ -765,22 +1001,38 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
             morsel = jar.get(SESSION_COOKIE)
             return morsel.value if morsel is not None else ""
 
-        def _require_auth(self) -> str | None:
+        def _shell_context(self) -> tuple[str, bool]:
+            org_name = portal.store.get_setting("org_name", "")
+            local_priv = True
+            with contextlib.suppress(Exception):
+                s = cfg_lib.load_all_settings(portal.console.paths)
+                if s.vision_provider == "openai-compatible" and s.vision_base_url:
+                    low = s.vision_base_url.lower()
+                    if not any(t in low for t in ("127.0.0.1", "localhost", "://10.", "://192.168.", "://172.")):
+                        local_priv = False
+            return org_name, local_priv
+
+        def _require_auth(self, *, require_admin: bool = False) -> tuple[str, str] | None:
             if not portal.store.has_portal_secret():
                 self._redirect("/setup-pin")
                 return None
-            csrf = portal.sessions.validate(self._session_token())
-            if not csrf:
+            hit = portal.sessions.validate_with_role(self._session_token())
+            if hit is None:
                 self._redirect("/login")
                 return None
-            return csrf
+            csrf, role = hit
+            if require_admin and role != "admin":
+                self._redirect("/monitor?" + urlencode({"err": "Administrator access is required for System and Settings."}))
+                return None
+            return csrf, role
 
         def _require_api_auth(
             self,
             *,
             check_csrf: bool = False,
+            require_admin: bool = False,
             payload: dict[str, Any] | None = None,
-        ) -> str | None:
+        ) -> tuple[str, str] | None:
             if not portal.store.has_portal_secret():
                 self._send_json(401, {
                     "ok": False,
@@ -789,10 +1041,11 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                     "setup_pin_required": True,
                 })
                 return None
-            csrf = portal.sessions.validate(self._session_token())
-            if not csrf:
+            hit = portal.sessions.validate_with_role(self._session_token())
+            if hit is None:
                 self._send_json(401, {"ok": False, "error": "Authentication required", "login_url": "/login"})
                 return None
+            csrf, role = hit
             if check_csrf:
                 hdr_tok = self.headers.get("X-CSRF-Token", "").strip()
                 body_tok = str((payload or {}).get("csrf_token") or "").strip()
@@ -800,7 +1053,10 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                 if not (cand and secrets.compare_digest(cand, csrf)):
                     self._send_json(403, {"ok": False, "error": "Invalid CSRF token"})
                     return None
-            return csrf
+            if require_admin and role != "admin":
+                self._send_json(403, {"ok": False, "error": "Administrator passcode required for this action."})
+                return None
+            return csrf, role
 
         def _read_json(self) -> dict[str, Any]:
             length = min(1_048_576, max(0, int(self.headers.get("Content-Length") or 0)))
@@ -815,9 +1071,7 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
         def _read_raw_bytes(self, max_bytes: int) -> bytes:
             length = max(0, int(self.headers.get("Content-Length") or 0))
             if length > max_bytes:
-                # Drain up to max_bytes + 1 so caller raises size error cleanly without huge allocation
-                data = self.rfile.read(min(length, max_bytes + 1))
-                return data
+                return self.rfile.read(min(length, max_bytes + 1))
             return self.rfile.read(length) if length else b""
 
         def _send_bytes(
@@ -828,16 +1082,17 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
             *,
             extra_headers: dict[str, str] | None = None,
         ) -> None:
-            self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("X-Frame-Options", "SAMEORIGIN")
-            self.send_header("Cache-Control", "no-store")
-            for k, v in (extra_headers or {}).items():
-                self.send_header(k, v)
-            self.end_headers()
-            self.wfile.write(data)
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "SAMEORIGIN")
+                self.send_header("Cache-Control", "no-store")
+                for k, v in (extra_headers or {}).items():
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(data)
 
         def _send_html(self, status: int, doc: str, *, extra_headers: dict[str, str] | None = None) -> None:
             self._send_bytes(status, doc.encode("utf-8"), "text/html; charset=utf-8", extra_headers=extra_headers)
@@ -910,6 +1165,13 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                         self.wfile.write(buf)
                         rem -= len(buf)
 
+        def _full_config_payload(self) -> dict[str, Any]:
+            base = portal.console.get_config_payload()
+            base["portal_settings"] = portal.store.get_settings()
+            base["rooms"] = iv_lib.discover_cameras(portal.store)
+            base["viewer_pin_enabled"] = portal.store.has_viewer_secret()
+            return base
+
         # --------------------------------------------------------------
         # HTTP GET Routes
         # --------------------------------------------------------------
@@ -925,14 +1187,11 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                 with contextlib.closing(portal.store._connect()) as conn:
                     s15 = int(conn.execute("SELECT COUNT(*) FROM summaries_15m").fetchone()[0])
                     s1h = int(conn.execute("SELECT COUNT(*) FROM summaries_1h").fetchone()[0])
-                setup_done = False
-                with contextlib.suppress(Exception):
-                    setup_done = bool(cfg_lib.load_appliance_meta(portal.console.paths).setup_completed)
                 self._send_json(200, {
                     "ok": True,
                     "service": "keystone-interview-portal",
                     "pinConfigured": portal.store.has_portal_secret(),
-                    "setupCompleted": setup_done,
+                    "setupCompleted": portal.is_setup_completed(),
                     "busy": portal.console.jobs.active_job() is not None,
                     "summaries15m": s15,
                     "summaries1h": s1h,
@@ -944,24 +1203,46 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                     self._redirect("/login")
                     return
                 body = """
-                <div class="card login-box">
-                  <h2>First-Time Security Setup</h2>
-                  <p class="muted">Set a 4–64 character PIN or password to protect the Keystone NOC Monitor, Appliance Configuration Center, Camera Timelines, and Transcript Reports on your LAN.</p>
+                <div class="card" style="padding:28px 30px">
+                  <div style="display:flex;align-items:center;gap:12px;margin-bottom:16px">
+                    <div class="rail-brand" style="margin:0">KS</div>
+                    <div>
+                      <h2 style="margin:0;font-size:21px">First-Time Security Setup</h2>
+                      <div class="muted">Welcome to Keystone Local AI for UniFi Protect</div>
+                    </div>
+                  </div>
+
+                  <div class="preflight-list">
+                    <div class="preflight-item">
+                      <span class="preflight-check"><svg class="ico sm"><use href="#ico-check"/></svg></span>
+                      <div><strong>100% On-Premises Privacy</strong><div class="muted">Audio, video &amp; transcripts never leave your local network</div></div>
+                    </div>
+                    <div class="preflight-item">
+                      <span class="preflight-check"><svg class="ico sm"><use href="#ico-check"/></svg></span>
+                      <div><strong>Private GPU AI Hardware Verified</strong><div class="muted">Local NVIDIA speech, vision &amp; search pipelines ready</div></div>
+                    </div>
+                    <div class="preflight-item">
+                      <span class="preflight-check"><svg class="ico sm"><use href="#ico-check"/></svg></span>
+                      <div><strong>Zero Video Duplication</strong><div class="muted">All camera recordings remain on your UniFi Protect NVR</div></div>
+                    </div>
+                  </div>
+
                   <form method="post" action="/setup-pin">
                     <div class="field" style="margin-bottom:12px">
-                      <label>New Portal PIN / Password (4–64 chars)</label>
-                      <input type="password" name="pin" minlength="4" maxlength="64" required autofocus/>
+                      <label>Create Administrator Passcode / PIN (4–64 characters)</label>
+                      <input type="password" name="pin" minlength="4" maxlength="64" placeholder="Enter 4–64 character passcode" required autofocus/>
                     </div>
                     <div class="field" style="margin-bottom:16px">
-                      <label>Confirm PIN / Password</label>
-                      <input type="password" name="pin_confirm" minlength="4" maxlength="64" required/>
+                      <label>Confirm Passcode / PIN</label>
+                      <input type="password" name="pin_confirm" minlength="4" maxlength="64" placeholder="Re-enter passcode" required/>
                     </div>
-                    <button type="submit" class="btn" style="width:100%">Save PIN &amp; Open Appliance Console</button>
+                    <button type="submit" class="btn" style="width:100%;min-height:42px">Save Passcode &amp; Continue →</button>
                   </form>
                 </div>
                 """
                 self._send_html(200, _portal_shell_html(
-                    title="Setup PIN", active_nav="", body_html=body, flash_msg=msg, flash_err=err, authenticated=False
+                    title="Welcome Setup", active_nav="", body_html=body, flash_msg=msg, flash_err=err,
+                    authenticated=False, onboarding_mode=True, narrow_onboard=True,
                 ))
                 return
 
@@ -969,50 +1250,79 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                 if not portal.store.has_portal_secret():
                     self._redirect("/setup-pin")
                     return
-                if portal.sessions.validate(self._session_token()):
-                    self._redirect(portal.default_landing_route())
+                hit = portal.sessions.validate_with_role(self._session_token())
+                if hit is not None:
+                    self._redirect(portal.default_landing_route(hit[1]))
                     return
                 wait_s = portal.sessions.check_lockout(self._client_ip())
                 lock_err = f"Too many failed attempts. Please wait {wait_s}s." if wait_s else err
-                body = """
-                <div class="card login-box">
-                  <h2>Keystone Appliance Console Sign In</h2>
-                  <p class="muted">Enter your Portal password or Appliance Admin PIN.</p>
+                org_name = portal.store.get_setting("org_name", "").strip()
+                sub_lbl = org_name or "100% On-Premises Local AI & Transcript Console"
+                body = f"""
+                <div class="card" style="padding:28px 30px">
+                  <div style="display:flex;align-items:center;gap:12px;margin-bottom:18px">
+                    <div class="rail-brand" style="margin:0">KS</div>
+                    <div>
+                      <h2 style="margin:0;font-size:20px">Keystone Local AI</h2>
+                      <div class="muted">{esc(sub_lbl)}</div>
+                    </div>
+                  </div>
                   <form method="post" action="/login">
                     <div class="field" style="margin-bottom:16px">
-                      <label>PIN / Password</label>
-                      <input type="password" name="pin" required autofocus/>
+                      <label>Passcode / PIN</label>
+                      <input type="password" name="pin" placeholder="Enter Admin or Viewer passcode" required autofocus/>
                     </div>
-                    <button type="submit" class="btn" style="width:100%">Sign In</button>
+                    <button type="submit" class="btn" style="width:100%;min-height:42px">Sign In</button>
                   </form>
                 </div>
                 """
                 self._send_html(200, _portal_shell_html(
-                    title="Sign In", active_nav="", body_html=body, flash_msg=msg, flash_err=lock_err, authenticated=False
+                    title="Sign In", active_nav="", body_html=body, flash_msg=msg, flash_err=lock_err,
+                    authenticated=False, onboarding_mode=True, narrow_onboard=True,
                 ))
                 return
 
-            # JSON / Binary API GET endpoints return 401 JSON when unauthenticated
+            # JSON / Binary API GET endpoints return 401/403 JSON
             if route.startswith("/api/"):
-                if self._require_api_auth() is None:
+                admin_only_gets = {"/api/config/state", "/api/backup/download", "/api/logs"}
+                needs_admin = route in admin_only_gets or route.startswith("/api/jobs/")
+                auth = self._require_api_auth(require_admin=needs_admin)
+                if auth is None:
                     return
+
                 if route == "/api/timeline":
+                    eff_lang = portal.store.get_setting("default_summary_lang", "en")
                     payload = iv_lib.build_day_timeline_payload(
                         portal.store,
                         date_str=qs.get("date") or None,
                         camera_id=qs.get("camera", "ALL"),
-                        summary_lang="en",
+                        summary_lang=eff_lang,
                         refresh_llm=(qs.get("refresh") == "1"),
                         llm_fn=portal.llm_fn,
                     )
                     self._send_json(200, payload)
                     return
+
+                if route == "/api/search":
+                    res = portal.store.search_all(
+                        qs.get("q", ""),
+                        camera_id=qs.get("camera", "ALL"),
+                        date_from=qs.get("from", ""),
+                        date_to=qs.get("to", ""),
+                        kind=qs.get("kind", "all"),
+                        limit=int(qs.get("limit") or 50),
+                    )
+                    self._send_json(200, res)
+                    return
+
                 if route == "/api/monitor/status":
                     self._send_json(200, portal.console.collect_monitor_snapshot())
                     return
+
                 if route == "/api/config/state":
-                    self._send_json(200, portal.console.get_config_payload())
+                    self._send_json(200, self._full_config_payload())
                     return
+
                 if route == "/api/backup/download":
                     try:
                         fname, raw_arc, warns = portal.console.export_identity_backup_bytes()
@@ -1024,6 +1334,7 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                         hdrs["X-Keystone-Backup-Warnings"] = "; ".join(warns)[:240]
                     self._send_bytes(200, raw_arc, "application/zstd", extra_headers=hdrs)
                     return
+
                 if route == "/api/logs":
                     try:
                         lines_n = int(qs.get("lines") or 120)
@@ -1031,6 +1342,7 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                     except Exception as exc:
                         self._send_json(400, {"ok": False, "error": wc_lib.plain_text(exc)})
                     return
+
                 m_job = re.match(r"^/api/jobs/([A-Za-z0-9_.-]+)$", route)
                 if m_job:
                     job = portal.console.jobs.get_job(m_job.group(1))
@@ -1039,39 +1351,45 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                     else:
                         self._send_json(200, {"ok": True, "job": job})
                     return
+
                 self._send_json(404, {"ok": False, "error": "Unknown API endpoint"})
                 return
 
-            csrf = self._require_auth()
-            if csrf is None:
+            admin_pages = {"/system", "/config", "/wizard", "/settings"}
+            auth = self._require_auth(require_admin=(route in admin_pages))
+            if auth is None:
                 return
+            csrf, role = auth
 
             if route == "/":
-                self._redirect(portal.default_landing_route())
+                self._redirect(portal.default_landing_route(role))
                 return
             if route == "/monitor":
-                self._render_monitor(csrf, msg, err)
+                self._render_monitor(csrf, role, msg, err)
+                return
+            if route == "/system":
+                self._render_system(csrf, role, msg, err)
                 return
             if route == "/wizard":
-                self._render_wizard(csrf, msg, err)
+                self._render_wizard(csrf, role, msg, err)
                 return
             if route == "/config":
-                self._render_config(csrf, qs, msg, err)
-                return
-            if route == "/timeline":
-                self._render_timeline(csrf, qs, msg, err)
-                return
-            if route == "/daily":
-                self._render_daily(csrf, qs, msg, err)
-                return
-            if route == "/adhoc":
-                self._render_adhoc(csrf, qs, msg, err)
-                return
-            if route == "/live":
-                self._render_live(csrf, qs, msg, err)
+                self._render_config(csrf, role, qs.get("tab", "protect"), msg, err)
                 return
             if route == "/settings":
-                self._render_settings(csrf, msg, err)
+                self._render_config(csrf, role, qs.get("tab", "workspace"), msg, err)
+                return
+            if route == "/timeline":
+                self._render_timeline(csrf, role, qs, msg, err)
+                return
+            if route == "/daily":
+                self._render_daily(csrf, role, qs, msg, err)
+                return
+            if route == "/adhoc":
+                self._render_adhoc(csrf, role, qs, msg, err)
+                return
+            if route == "/live":
+                self._render_live(csrf, role, qs, msg, err)
                 return
 
             m_rep = re.match(r"^/report/([A-Za-z0-9_.-]+)/(view|download/(html|md|json|srt|txt|zip))$", route)
@@ -1104,132 +1422,189 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
 
             self._send_html(404, "<h1>404 Not Found</h1>")
 
-        def _render_monitor(self, csrf: str, msg: str, err: str) -> None:
+        def _render_monitor(self, csrf: str, role: str, msg: str, err: str) -> None:
             snap = portal.console.collect_monitor_snapshot()
-            body = wc_lib.render_monitor_body(snap)
+            org_name = portal.store.get_setting("org_name", "")
+            body = wc_lib.render_monitor_body(snap, is_admin=(role == "admin"))
             self._send_html(200, _portal_shell_html(
-                title="Live NOC Monitor",
+                title="Overview",
                 active_nav="monitor",
                 body_html=body,
                 csrf_token=csrf,
+                role=role,
+                org_name=org_name,
+                local_privacy_ok=bool(snap.get("local_privacy_verified", True)),
                 flash_msg=msg,
                 flash_err=err,
                 wide_wrap=True,
             ))
 
-        def _render_wizard(self, csrf: str, msg: str, err: str) -> None:
+        def _render_system(self, csrf: str, role: str, msg: str, err: str) -> None:
+            snap = portal.console.collect_monitor_snapshot()
             cfg = portal.console.get_config_payload()
-            body = wc_lib.render_wizard_body(cfg)
+            org_name = portal.store.get_setting("org_name", "")
+            body = wc_lib.render_system_body(snap, cfg)
             self._send_html(200, _portal_shell_html(
-                title="4-Step Setup Wizard",
+                title="System & AI Engines",
+                active_nav="system",
+                body_html=body,
+                csrf_token=csrf,
+                role=role,
+                org_name=org_name,
+                local_privacy_ok=bool(snap.get("local_privacy_verified", True)),
+                flash_msg=msg,
+                flash_err=err,
+                wide_wrap=True,
+            ))
+
+        def _render_wizard(self, csrf: str, role: str, msg: str, err: str) -> None:
+            cfg = portal.console.get_config_payload()
+            ps = portal.store.get_settings()
+            is_first_boot = not portal.is_setup_completed()
+            body = wc_lib.render_wizard_body(cfg, ps)
+            org_name, local_priv = self._shell_context()
+            self._send_html(200, _portal_shell_html(
+                title="Guided Setup",
                 active_nav="wizard",
                 body_html=body,
                 csrf_token=csrf,
+                role=role,
+                org_name=org_name,
+                local_privacy_ok=local_priv,
                 flash_msg=msg,
                 flash_err=err,
-                wide_wrap=True,
+                onboarding_mode=is_first_boot,
+                wide_wrap=not is_first_boot,
             ))
 
-        def _render_config(self, csrf: str, qs: dict[str, str], msg: str, err: str) -> None:
-            cfg = portal.console.get_config_payload()
-            body = wc_lib.render_config_body(cfg, active_tab=qs.get("tab", "protect"))
+        def _render_config(self, csrf: str, role: str, active_tab: str, msg: str, err: str) -> None:
+            full = self._full_config_payload()
+            body = wc_lib.render_config_body(
+                full,
+                portal_settings=full["portal_settings"],
+                rooms=full["rooms"],
+                viewer_pin_enabled=full["viewer_pin_enabled"],
+                active_tab=active_tab,
+            )
+            org_name, local_priv = self._shell_context()
             self._send_html(200, _portal_shell_html(
-                title="Appliance Configuration",
+                title="Settings",
                 active_nav="config",
                 body_html=body,
                 csrf_token=csrf,
+                role=role,
+                org_name=org_name,
+                local_privacy_ok=local_priv,
                 flash_msg=msg,
                 flash_err=err,
                 wide_wrap=True,
             ))
 
-        def _render_timeline(self, csrf: str, qs: dict[str, str], msg: str, err: str) -> None:
+        def _render_timeline(self, csrf: str, role: str, qs: dict[str, str], msg: str, err: str) -> None:
             avail_dates = iv_lib.list_available_dates(portal.store, limit=10)
             today = dt.datetime.now().astimezone().strftime("%Y-%m-%d")
-            # Default to requested date, or most recent date with speech transcripts if today has none yet
+            auto_jumped = False
             if qs.get("date"):
                 date_str = qs["date"]
             else:
                 speech_day = next((d["date"] for d in avail_dates if d["speech_count"] > 0), "")
                 date_str = speech_day or today
+                auto_jumped = bool(speech_day and speech_day != today)
 
             cam_filter = (qs.get("camera") or "ALL").strip() or "ALL"
+            eff_lang = portal.store.get_setting("default_summary_lang", "en")
             payload = iv_lib.build_day_timeline_payload(
                 portal.store,
                 date_str=date_str,
                 camera_id=cam_filter,
-                summary_lang="en",
+                summary_lang=eff_lang,
                 refresh_llm=(qs.get("refresh") == "1"),
                 llm_fn=portal.llm_fn,
             )
 
             all_cams = iv_lib.discover_cameras(portal.store)
-            cam_opts = ['<option value="ALL">All Active Cameras</option>']
+            cam_opts = ['<option value="ALL">All Rooms</option>']
             for c in all_cams:
                 sel = " selected" if c["camera_id"] == cam_filter.upper() else ""
-                badge = f" ({c['transcript_count']} speech / {c['event_count']} actions)" if (c["transcript_count"] or c["event_count"]) else ""
-                cam_opts.append(f'<option value="{esc(c["camera_id"])}"{sel}>{esc(c["room_name"])} [{esc(c["camera_id"])}]{esc(badge)}</option>')
+                badge = f" ({c['transcript_count']} speech)" if c["transcript_count"] else ""
+                cam_opts.append(f'<option value="{esc(c["camera_id"])}"{sel}>{esc(c["room_name"])}{esc(badge)}</option>')
 
             chips_html = "".join(
                 f'<a class="date-chip{" active" if d["date"] == date_str else ""}" '
                 f'href="/timeline?{urlencode({"date": d["date"], "camera": cam_filter})}">'
-                f'{esc(d["date"])} ({int(d["speech_count"])} speech · {int(d["action_count"])} act)</a>'
+                f'{esc(d["date"])} · {int(d["speech_count"])} speech</a>'
                 for d in avail_dates
             )
 
-            # Safe JSON embedding inside HTML <script>
+            jump_notice = (
+                f'<div class="alert info" style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">'
+                f'<span>Showing <strong>{esc(date_str)}</strong> — the most recent day with recorded speech.</span>'
+                f'<a class="btn sec sm" href="/timeline?{urlencode({"date": today, "camera": cam_filter})}">Switch to Today ({esc(today)})</a></div>'
+                if auto_jumped else ""
+            )
+
             safe_json = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
+            org_name, local_priv = self._shell_context()
 
             body = f"""
+            {jump_notice}
             <div class="sticky-zoom">
               <div class="row" style="justify-content:space-between;align-items:center">
-                <form method="get" action="/timeline" class="row" style="align-items:center;margin:0">
-                  <div class="field" style="min-width:145px;flex:0">
+                <form method="get" action="/timeline" class="row" style="align-items:center;margin:0;gap:10px">
+                  <div class="field" style="min-width:142px;flex:0">
                     <label>Date</label>
                     <input type="date" name="date" value="{esc(date_str)}" onchange="this.form.submit()"/>
                   </div>
-                  <div class="field" style="min-width:250px;flex:0">
-                    <label>Camera</label>
+                  <div class="field" style="min-width:200px;flex:0">
+                    <label>Room Scope</label>
                     <select name="camera" onchange="this.form.submit()">{"".join(cam_opts)}</select>
                   </div>
-                  <label style="font-size:12.5px;font-weight:600;margin-top:16px;display:flex;align-items:center;gap:5px">
-                    <input type="checkbox" id="hide-idle-cams" checked/> Hide Idle Cameras
+                  <div class="field" style="min-width:210px;flex:1">
+                    <label>Filter Day</label>
+                    <input type="text" id="tl-day-filter" placeholder="Filter topics, speech or people..."/>
+                  </div>
+                  <label style="font-size:12.5px;font-weight:600;margin-top:18px;display:flex;align-items:center;gap:5px;cursor:pointer">
+                    <input type="checkbox" id="hide-idle-cams" checked/> Active Rooms Only
                   </label>
-                  <label style="font-size:12.5px;font-weight:600;margin-top:16px;display:flex;align-items:center;gap:5px">
-                    <input type="checkbox" id="raw-speech-only"/> Speech Only (in Raw Zoom)
+                  <label style="font-size:12.5px;font-weight:600;margin-top:18px;display:flex;align-items:center;gap:5px;cursor:pointer">
+                    <input type="checkbox" id="raw-speech-only"/> Speech Only
                   </label>
                 </form>
 
-                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-                  <span style="font-size:12.5px;font-weight:700;color:#334155">Timeline Zoom:</span>
-                  <button type="button" class="btn sec sm" id="zoom-minus" title="Zoom Out">−</button>
-                  <input type="range" id="global-zoom-slider" min="1" max="3" step="1" value="1" style="width:90px;cursor:pointer"/>
-                  <button type="button" class="btn sec sm" id="zoom-plus" title="Zoom In">+</button>
-                  <div class="pills">
-                    <button type="button" class="pill active" data-global-zoom="1">1 · Hourly (Default)</button>
-                    <button type="button" class="pill" data-global-zoom="2">2 · 15-Min</button>
-                    <button type="button" class="pill" data-global-zoom="3">3 · Raw Script</button>
-                  </div>
+                <div class="pills">
+                  <button type="button" class="pill active" data-global-zoom="1">1 · Hourly (Default)</button>
+                  <button type="button" class="pill" data-global-zoom="2">2 · 15-Min</button>
+                  <button type="button" class="pill" data-global-zoom="3">3 · Raw Script</button>
                 </div>
               </div>
-              <div class="date-chips">
-                <span class="muted" style="align-self:center;margin-right:4px">Recent Activity:</span>
-                {chips_html}
-              </div>
-              <div class="muted" style="margin-top:6px">
-                Tip: Default view shows <strong>Hourly English Summaries</strong> (rolled up from 15-min summaries). Scroll your mouse wheel over any camera's 24h bar, click any summary block, or drag the zoom slider to drill into <strong>15-Min Summaries</strong> and the <strong>Raw Verbatim Script</strong> (auto-detected spoken language).
-              </div>
+              <div class="date-chips">{chips_html}</div>
             </div>
 
-            <div id="camera-lanes"></div>
+            <div class="tl-layout">
+              <aside class="tl-sidebar" aria-label="Room switcher">
+                <input type="text" id="tl-cam-search" placeholder="Find room..." style="width:100%;min-height:34px;margin-bottom:8px;font-size:12.5px"/>
+                <div id="tl-cam-list" style="display:flex;flex-direction:column;gap:3px"></div>
+              </aside>
+              <div id="camera-lanes" style="min-width:0"></div>
+            </div>
+
             <script id="timeline-payload" type="application/json">{safe_json}</script>
             <script>{_TIMELINE_JS}</script>
             """
             self._send_html(200, _portal_shell_html(
-                title="Camera Timeline", active_nav="timeline", body_html=body, csrf_token=csrf, flash_msg=msg, flash_err=err
+                title="Cameras & Conversations",
+                active_nav="timeline",
+                body_html=body,
+                csrf_token=csrf,
+                role=role,
+                org_name=org_name,
+                local_privacy_ok=local_priv,
+                flash_msg=msg,
+                flash_err=err,
+                wide_wrap=True,
             ))
 
-        def _render_daily(self, csrf: str, qs: dict[str, str], msg: str, err: str) -> None:
+        def _render_daily(self, csrf: str, role: str, qs: dict[str, str], msg: str, err: str) -> None:
             today = dt.datetime.now().astimezone().strftime("%Y-%m-%d")
             date_str = qs.get("date", today)
             bucket = 15 if qs.get("bucket") == "15" else 60
@@ -1240,16 +1615,15 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
             report_id = f"daily-{date_str}-{scope_slug}-{bucket}m"
             rep = portal.store.get_report(report_id)
 
-            cam_opts = ['<option value="ALL">All Cameras</option>']
+            cam_opts = ['<option value="ALL">All Consented Rooms</option>']
             for c in cams:
                 sel = " selected" if c["camera_id"] == cam_filter.upper() else ""
-                stats_badge = f" [{c['transcript_count']} speech / {c['event_count']} actions]" if (c["transcript_count"] or c["event_count"]) else ""
-                cam_opts.append(f'<option value="{esc(c["camera_id"])}"{sel}>{esc(c["room_name"])} ({esc(c["camera_id"])}){esc(stats_badge)}</option>')
+                stats_badge = f" ({c['transcript_count']} speech)" if c["transcript_count"] else ""
+                cam_opts.append(f'<option value="{esc(c["camera_id"])}"{sel}>{esc(c["room_name"])}{esc(stats_badge)}</option>')
 
             q15 = urlencode({"date": date_str, "camera": cam_filter, "bucket": "15"})
             q60 = urlencode({"date": date_str, "camera": cam_filter, "bucket": "60"})
 
-            rep_html = ""
             if rep is not None:
                 parties = json.loads(str(rep.get("parties_json") or "[]"))
                 buckets = json.loads(str(rep.get("buckets_json") or "[]"))
@@ -1257,37 +1631,42 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                 for b in buckets:
                     p_tags = "".join(f'<span class="tag party">{esc(str(p))}</span>' for p in (b.get("parties") or [])) or "—"
                     t_list = "<br/>".join(f"• {esc(str(t))}" for t in (b.get("topics") or [])) or "—"
-                    sub_note = f'<div class="muted">Rolled up from {int(b["active_15m_slots"])}× 15m summaries</div>' if b.get("active_15m_slots") else ""
                     rows.append(
-                        f'<tr><td><strong>{esc(str(b.get("slot_label") or ""))}</strong>{sub_note}</td>'
+                        f'<tr><td><strong>{esc(str(b.get("slot_label") or ""))}</strong></td>'
                         f'<td>{esc(str(b.get("room_name") or b.get("camera_id") or ""))}</td>'
                         f"<td>{p_tags}</td>"
                         f'<td>{esc(str(b.get("actions_summary") or "—"))}</td>'
                         f"<td>{t_list}</td>"
-                        f'<td>{int(b.get("transcript_count") or 0)} segs</td></tr>'
+                        f'<td class="num">{int(b.get("transcript_count") or 0)}</td></tr>'
                     )
                 table_block = (
-                    "<table><thead><tr><th>Time Slot</th><th>Room / Camera</th><th>Parties Present</th>"
-                    "<th>Observed Actions</th><th>Topics Discussed (English)</th><th>Raw Speech</th></tr></thead>"
+                    "<table><thead><tr><th>Time</th><th>Room</th><th>Participants</th>"
+                    "<th>Room Activity</th><th>Topics Discussed</th><th>Speech</th></tr></thead>"
                     f"<tbody>{''.join(rows)}</tbody></table>"
                     if rows
-                    else '<p class="muted">No active visitors or transcripts were recorded on this date/scope.</p>'
+                    else '<p class="muted">No conversations or room activity recorded on this date.</p>'
                 )
                 rid = esc(str(rep["report_id"]))
-                heading = "15-Minute English Summaries" if bucket == 15 else "1-Hour English Summaries (Synthesized from 15-Minute Summaries)"
+                heading = "15-Minute Detail" if bucket == 15 else "Hourly Overview"
+                is_pinned = int(rep.get("pinned") or 0) == 1
+                pin_badge = ' <span class="badge warn"><svg class="ico sm"><use href="#ico-lock"/></svg>Legal Hold</span>' if is_pinned else ""
                 rep_html = f"""
                 <div class="card">
                   <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:12px">
                     <div>
-                      <h2 style="margin:0">{esc(str(rep["title"]))}</h2>
-                      <div class="muted">Parties: {"".join(f'<span class="tag party">{esc(str(p))}</span>' for p in parties) or "None"}</div>
+                      <h2 style="margin:0">{esc(str(rep["title"]))}{pin_badge}</h2>
+                      <div class="muted">Record ID: <code>{rid}</code> · Participants: {"".join(f'<span class="tag party">{esc(str(p))}</span>' for p in parties) or "None tagged"}</div>
                     </div>
-                    <div class="row">
-                      <a class="btn green" target="_blank" href="/report/{rid}/view?print=1">Print / Save PDF</a>
-                      <a class="btn sec" target="_blank" href="/report/{rid}/view">Full Verbatim View</a>
-                      <a class="btn sec" href="/report/{rid}/download/html">HTML</a>
-                      <a class="btn sec" href="/report/{rid}/download/md">Markdown</a>
-                      <a class="btn sec" href="/report/{rid}/download/json">JSON</a>
+                    <div class="row" style="align-items:center">
+                      <a class="btn" target="_blank" href="/report/{rid}/view">Print Preview / Save PDF</a>
+                      <details style="position:relative">
+                        <summary class="btn sec" style="list-style:none">More Formats ▾</summary>
+                        <div class="card" style="position:absolute;right:0;top:42px;z-index:30;min-width:170px;padding:8px;display:flex;flex-direction:column;gap:6px">
+                          <a class="btn sec sm" href="/report/{rid}/download/html">Download HTML</a>
+                          <a class="btn sec sm" href="/report/{rid}/download/md">Download Markdown</a>
+                          <a class="btn sec sm" href="/report/{rid}/download/json">Download JSON</a>
+                        </div>
+                      </details>
                     </div>
                   </div>
                   <h3>Executive Summary</h3>
@@ -1297,79 +1676,190 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                 </div>
                 """
             else:
+                # Auto-render Live Rolling Digest immediately so users never hit an empty "Click Generate" wall!
+                eff_lang = portal.store.get_setting("default_summary_lang", "en")
+                live_tl = iv_lib.build_day_timeline_payload(
+                    portal.store, date_str=date_str, camera_id=cam_filter, summary_lang=eff_lang, llm_fn=portal.llm_fn
+                )
+                live_rows: list[str] = []
+                for c in live_tl.get("cameras") or []:
+                    slots = c.get("slots_15m") if bucket == 15 else c.get("hourly")
+                    for s in slots or []:
+                        p_tags = "".join(f'<span class="tag party">{esc(str(p))}</span>' for p in (s.get("parties") or [])) or "—"
+                        t_list = "<br/>".join(f"• {esc(str(t))}" for t in (s.get("topics") or [])) or "—"
+                        live_rows.append(
+                            f'<tr><td><strong>{esc(str(s.get("slot_label") or ""))}</strong></td>'
+                            f'<td>{esc(str(c.get("room_name") or ""))}</td>'
+                            f"<td>{p_tags}</td>"
+                            f'<td>{esc(str(s.get("actions_summary") or "—"))}</td>'
+                            f"<td>{t_list}</td>"
+                            f'<td class="num">{int(s.get("transcript_count") or 0)}</td></tr>'
+                        )
+                live_tbl = (
+                    "<table><thead><tr><th>Time</th><th>Room</th><th>Participants</th>"
+                    "<th>Room Activity</th><th>Topics Discussed</th><th>Speech</th></tr></thead>"
+                    f"<tbody>{''.join(live_rows)}</tbody></table>"
+                    if live_rows
+                    else f'<p class="muted">No conversations or room activity recorded yet for <strong>{esc(date_str)}</strong>.</p>'
+                )
                 rep_html = f"""
                 <div class="card">
-                  <p class="muted">No saved {bucket}-minute daily report yet for <strong>{esc(date_str)}</strong> ({esc(cam_filter)}). Click <strong>Generate / Refresh Report Now</strong> above to build it.</p>
+                  <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:10px">
+                    <div>
+                      <h2 style="margin:0">Live Digest · {esc(date_str)} ({("15-Minute Detail" if bucket == 15 else "Hourly Overview")})</h2>
+                      <div class="muted">Click <strong>Compile Official PDF Snapshot</strong> above to archive a permanent printable PDF &amp; record ID.</div>
+                    </div>
+                    <span class="badge info">Live Rolling View</span>
+                  </div>
+                  {live_tbl}
                 </div>
                 """
 
-            recent_daily = portal.store.list_reports(kind="daily", limit=12)
-            rec_rows = "".join(
-                f'<tr><td>{esc(str(r.get("report_date") or ""))}</td>'
-                f'<td>{esc(str(r.get("room_name") or r["camera_id"]))}</td>'
-                f'<td>{int(r["bucket_minutes"])} min</td>'
-                f'<td><a class="btn sec sm" target="_blank" href="/report/{esc(str(r["report_id"]))}/view">Open</a> '
-                f'<a class="btn sec sm" target="_blank" href="/report/{esc(str(r["report_id"]))}/view?print=1">Print PDF</a></td></tr>'
-                for r in recent_daily
-            )
+            recent_daily = portal.store.list_reports(kind="daily", limit=15)
+            del_col = role == "admin"
+            rec_rows_list: list[str] = []
+            for r in recent_daily:
+                rid_s = esc(str(r["report_id"]))
+                r_pin = int(r.get("pinned") or 0) == 1
+                hold_tag = ' <span class="badge warn"><svg class="ico sm"><use href="#ico-lock"/></svg>Legal Hold</span>' if r_pin else ""
+                admin_btns = ""
+                if del_col:
+                    admin_btns = (
+                        f' <button type="button" class="btn sec sm" data-pin-rep="{rid_s}" data-pinned="{"1" if r_pin else "0"}">'
+                        f'{"Release Hold" if r_pin else "Legal Hold"}</button>'
+                        + ("" if r_pin else f' <button type="button" class="btn sec sm" data-del-rep="{rid_s}">Delete</button>')
+                    )
+                rec_rows_list.append(
+                    f'<tr><td><strong>{esc(str(r.get("report_date") or ""))}</strong>{hold_tag}</td>'
+                    f'<td>{esc(str(r.get("room_name") or r["camera_id"]))}</td>'
+                    f'<td>{"15-Minute Detail" if int(r["bucket_minutes"]) == 15 else "Hourly Overview"}</td>'
+                    f'<td style="text-align:right"><a class="btn sm" target="_blank" href="/report/{rid_s}/view">Print Preview / PDF</a>'
+                    + admin_btns
+                    + "</td></tr>"
+                )
+            rec_rows = "".join(rec_rows_list)
 
+            del_js = """
+            <script>
+            document.querySelectorAll("[data-pin-rep]").forEach(btn => {
+              btn.onclick = async () => {
+                const rid = btn.getAttribute("data-pin-rep");
+                const nextPin = btn.getAttribute("data-pinned") !== "1";
+                const r = await KSConsole.apiJson("/api/reports/pin", { method: "POST", json: { report_id: rid, pinned: nextPin } });
+                if (r.ok) window.location.reload();
+              };
+            });
+            document.querySelectorAll("[data-del-rep]").forEach(btn => {
+              btn.onclick = () => {
+                const rid = btn.getAttribute("data-del-rep");
+                KSConsole.openConfirm({
+                  title: "Delete Saved Report",
+                  html: "Permanently remove report <code>" + KSConsole.esc(rid) + "</code> and its exported files?",
+                  btnClass: "danger",
+                  confirmLabel: "Delete Report",
+                  onConfirm: async (showErr) => {
+                    const r = await KSConsole.apiJson("/api/reports/delete", { method: "POST", json: { report_id: rid } });
+                    if (!r.ok) { showErr(r.data.error || "Delete failed"); return; }
+                    window.location.reload();
+                  }
+                });
+              };
+            });
+            </script>
+            """ if del_col else ""
+
+            org_name, local_priv = self._shell_context()
             body = f"""
+            {_reports_subnav_html("daily")}
             <div class="card">
               <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:14px">
                 <div>
-                  <h2 style="margin:0">Daily Management Reports (English)</h2>
-                  <div class="muted">Auto-language speech recognition → English 15-minute summaries → English 1-hour rollups (video stays on UniFi Protect DVR).</div>
+                  <h2 style="margin:0">Daily Room Digests</h2>
+                  <div class="muted">100-language automatic speech recognition summarized into clean 15-minute and hourly executive digests.</div>
                 </div>
                 <div class="pills">
-                  <a class="pill{" active" if bucket == 15 else ""}" href="/daily?{q15}">15-Minute Summaries</a>
-                  <a class="pill{" active" if bucket == 60 else ""}" href="/daily?{q60}">1-Hour Rollups</a>
+                  <a class="pill{" active" if bucket == 60 else ""}" href="/daily?{q60}">Hourly Overview</a>
+                  <a class="pill{" active" if bucket == 15 else ""}" href="/daily?{q15}">15-Minute Detail</a>
                 </div>
               </div>
               <form method="post" action="/daily/generate" class="row">
                 <input type="hidden" name="csrf_token" value="{esc(csrf)}"/>
                 <div class="field">
-                  <label>Report Date</label>
+                  <label>Date</label>
                   <input type="date" name="date" value="{esc(date_str)}" required/>
                 </div>
                 <div class="field">
-                  <label>Room / Camera</label>
+                  <label>Room</label>
                   <select name="camera">{"".join(cam_opts)}</select>
                 </div>
                 <div class="field">
-                  <label>Granularity</label>
+                  <label>Summary Detail</label>
                   <select name="bucket">
-                    <option value="15"{" selected" if bucket == 15 else ""}>15-Minute Summaries</option>
-                    <option value="60"{" selected" if bucket == 60 else ""}>1-Hour Rollup (from 15m)</option>
+                    <option value="60"{" selected" if bucket == 60 else ""}>Hourly Overview</option>
+                    <option value="15"{" selected" if bucket == 15 else ""}>15-Minute Detail</option>
                   </select>
                 </div>
-                <button type="submit" class="btn">Generate / Refresh Report Now</button>
+                <button type="submit" class="btn">Compile Official PDF Snapshot</button>
               </form>
             </div>
             {rep_html}
             <div class="card">
-              <h3>Recent Daily Reports</h3>
-              {("<table><thead><tr><th>Date</th><th>Scope</th><th>Slot Size</th><th>Actions</th></tr></thead><tbody>" + rec_rows + "</tbody></table>") if rec_rows else '<p class="muted">None generated yet.</p>'}
+              <h3>Archived Daily Snapshots</h3>
+              {("<table><thead><tr><th>Date</th><th>Scope</th><th>Detail</th><th></th></tr></thead><tbody>" + rec_rows + "</tbody></table>") if rec_rows else '<p class="muted">No archived snapshots yet.</p>'}
             </div>
+            {del_js}
             """
             self._send_html(200, _portal_shell_html(
-                title="Daily Management Reports", active_nav="daily", body_html=body, csrf_token=csrf, flash_msg=msg, flash_err=err
+                title="Reports & Copies",
+                active_nav="daily",
+                body_html=body,
+                csrf_token=csrf,
+                role=role,
+                org_name=org_name,
+                local_privacy_ok=local_priv,
+                flash_msg=msg,
+                flash_err=err,
             ))
 
-        def _render_adhoc(self, csrf: str, qs: dict[str, str], msg: str, err: str) -> None:
+        def _render_adhoc(self, csrf: str, role: str, qs: dict[str, str], msg: str, err: str) -> None:
             now_dt = dt.datetime.now().astimezone()
-            start_default = qs.get("start_dt") or (now_dt - dt.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M")
-            end_default = qs.get("end_dt") or now_dt.strftime("%Y-%m-%dT%H:%M")
-            sel_cam_q = (qs.get("camera") or "").strip().upper()
-            sel_bucket_q = qs.get("bucket", "15")
+            amend_rep = portal.store.get_report(qs["amend"]) if qs.get("amend") else None
+            if amend_rep is not None:
+                s_loc = dt.datetime.fromtimestamp(int(amend_rep["start_ms"]) / 1000.0, tz=now_dt.tzinfo)
+                e_loc = dt.datetime.fromtimestamp(int(amend_rep["end_ms"]) / 1000.0, tz=now_dt.tzinfo)
+                start_default = s_loc.strftime("%Y-%m-%dT%H:%M")
+                end_default = e_loc.strftime("%Y-%m-%dT%H:%M")
+                sel_cam_q = str(amend_rep.get("camera_id") or "").strip().upper()
+                sel_bucket_q = str(int(amend_rep.get("bucket_minutes") or 0))
+                title_default = str(amend_rep.get("title") or "")
+                parties_default = ", ".join(str(p) for p in json.loads(str(amend_rep.get("parties_json") or "[]")))
+            else:
+                start_default = qs.get("start_dt") or (now_dt - dt.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M")
+                end_default = qs.get("end_dt") or now_dt.strftime("%Y-%m-%dT%H:%M")
+                sel_cam_q = (qs.get("camera") or "").strip().upper()
+                sel_bucket_q = qs.get("bucket", "15")
+                title_default = qs.get("title", "")
+                parties_default = qs.get("parties", "")
+
             cams = iv_lib.discover_cameras(portal.store)
+            known_names = sorted({
+                (str(a["display_name"]) + (f" ({a['role_note']})" if a.get("role_note") else "")).strip()
+                for a in portal.store.list_party_aliases()
+                if str(a.get("display_name") or "").strip()
+            })
+            parties_datalist = (
+                '<datalist id="known-parties-list">'
+                + "".join(f'<option value="{esc(nm)}"></option>' for nm in known_names[:40])
+                + "</datalist>"
+            )
 
             cam_opts = []
             for c in cams:
                 sel = " selected" if c["camera_id"] == sel_cam_q else ""
-                stats_badge = f" [{c['transcript_count']} speech / {c['event_count']} actions]" if (c["transcript_count"] or c["event_count"]) else ""
-                cam_opts.append(f'<option value="{esc(c["camera_id"])}"{sel}>{esc(c["room_name"])} ({esc(c["camera_id"])}){esc(stats_badge)}</option>')
+                stats_badge = f" ({c['transcript_count']} speech)" if c["transcript_count"] else ""
+                cam_opts.append(f'<option value="{esc(c["camera_id"])}"{sel}>{esc(c["room_name"])}{esc(stats_badge)}</option>')
             if not cam_opts:
-                cam_opts.append('<option value="ROOM1">ROOM1</option>')
+                cam_opts.append('<option value="ROOM1">Room 1</option>')
 
             focus_id = qs.get("report_id", "")
             focus_html = ""
@@ -1377,115 +1867,212 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                 rep = portal.store.get_report(focus_id)
                 if rep is not None:
                     rid = esc(str(rep["report_id"]))
+                    f_pin = int(rep.get("pinned") or 0) == 1
+                    hold_badge = ' <span class="badge warn"><svg class="ico sm"><use href="#ico-lock"/></svg>Legal Hold</span>' if f_pin else ""
                     focus_html = f"""
-                    <div class="card" style="border-color:#2563eb;border-width:2px">
-                      <h2>Ad-Hoc Report &amp; Participant Written Copy Ready</h2>
-                      <p><strong>{esc(str(rep["title"]))}</strong> <span class="muted">(Video recording retained on UniFi Protect DVR)</span></p>
-                      <div class="row" style="margin-bottom:12px">
-                        <a class="btn green" target="_blank" href="/report/{rid}/view?print=1">Print / Save PDF Copy</a>
-                        <a class="btn sec" target="_blank" href="/report/{rid}/view">View Report</a>
-                        <a class="btn sec" href="/report/{rid}/download/txt">Verbatim (.TXT)</a>
-                        <a class="btn sec" href="/report/{rid}/download/srt">Subtitles (.SRT)</a>
-                        <a class="btn" href="/report/{rid}/download/zip">Participant Transcript Bundle (.ZIP)</a>
+                    <div class="card" style="border-color:var(--accent);border-width:1.5px">
+                      <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:10px">
+                        <div>
+                          <h2 style="margin:0">Session &amp; Participant Copy Ready{hold_badge}</h2>
+                          <div class="muted"><strong>{esc(str(rep["title"]))}</strong> · Video retained on local UniFi Protect NVR</div>
+                        </div>
+                        <div class="row" style="align-items:center">
+                          <a class="btn" target="_blank" href="/report/{rid}/view">Print Preview / Save PDF</a>
+                          <a class="btn sec" href="/report/{rid}/download/zip">Participant Package (.ZIP)</a>
+                          <a class="btn sec" href="/adhoc?amend={rid}">Amend</a>
+                          <details style="position:relative">
+                            <summary class="btn-ghost" style="list-style:none">More Formats ▾</summary>
+                            <div class="card" style="position:absolute;right:0;top:42px;z-index:30;min-width:175px;padding:8px;display:flex;flex-direction:column;gap:6px">
+                              <a class="btn sec sm" href="/report/{rid}/download/txt">Verbatim Text (.TXT)</a>
+                              <a class="btn sec sm" href="/report/{rid}/download/srt">Subtitles (.SRT)</a>
+                              <a class="btn sec sm" href="/report/{rid}/download/md">Markdown (.MD)</a>
+                              <a class="btn sec sm" href="/report/{rid}/download/json">Structured (.JSON)</a>
+                            </div>
+                          </details>
+                        </div>
                       </div>
                       <div class="exec-pre">{esc(str(rep.get("executive_summary") or ""))}</div>
                     </div>
                     """
 
             adhoc_list = portal.store.list_reports(kind="adhoc", limit=25)
+            del_col = role == "admin"
             rows = []
             for r in adhoc_list:
                 rid = esc(str(r["report_id"]))
                 b_m = int(r["bucket_minutes"])
-                gran = f"{b_m}m" if b_m > 0 else "Session"
+                gran = f"{b_m}-Min" if b_m > 0 else "Unified Session"
+                r_pin = int(r.get("pinned") or 0) == 1
+                hold_tag = ' <span class="badge warn"><svg class="ico sm"><use href="#ico-lock"/></svg>Legal Hold</span>' if r_pin else ""
+                admin_btns = ""
+                if del_col:
+                    admin_btns = (
+                        f' <button type="button" class="btn sec sm" data-pin-rep="{rid}" data-pinned="{"1" if r_pin else "0"}">'
+                        f'{"Release Hold" if r_pin else "Legal Hold"}</button>'
+                        + ("" if r_pin else f' <button type="button" class="btn sec sm" data-del-rep="{rid}">Delete</button>')
+                    )
                 rows.append(
-                    f'<tr><td><strong>{esc(str(r["title"]))}</strong><div class="muted">{esc(iv_lib.fmt_datetime(int(r["start_ms"])))} → {esc(iv_lib.fmt_clock(int(r["end_ms"])))}</div></td>'
+                    f'<tr><td><strong>{esc(str(r["title"]))}</strong>{hold_tag}<div class="muted num">{esc(iv_lib.fmt_datetime(int(r["start_ms"])))} → {esc(iv_lib.fmt_clock(int(r["end_ms"])))}</div></td>'
                     f'<td>{esc(str(r.get("room_name") or r["camera_id"]))}</td>'
                     f"<td>{esc(gran)}</td>"
-                    f'<td><a class="btn sec sm" target="_blank" href="/report/{rid}/view?print=1">Print PDF</a> '
-                    f'<a class="btn sec sm" href="/report/{rid}/download/zip">Transcript .ZIP</a> '
-                    f'<a class="btn sec sm" href="/adhoc?report_id={rid}">Details</a></td></tr>'
+                    f'<td style="text-align:right">'
+                    f'<a class="btn sm" target="_blank" href="/report/{rid}/view">Print / PDF</a> '
+                    f'<a class="btn sec sm" href="/report/{rid}/download/zip">Package .ZIP</a> '
+                    f'<a class="btn sec sm" href="/adhoc?amend={rid}">Amend</a>'
+                    + admin_btns
+                    + "</td></tr>"
                 )
 
+            preset_js = """
+            <script>
+            (function() {
+              function pad(n){return String(n).padStart(2,"0");}
+              function fmtLocal(d){return d.getFullYear()+"-"+pad(d.getMonth()+1)+"-"+pad(d.getDate())+"T"+pad(d.getHours())+":"+pad(d.getMinutes());}
+              document.querySelectorAll("[data-win-preset]").forEach(btn => {
+                btn.onclick = () => {
+                  const now = new Date();
+                  const sEl = document.getElementById("adhoc-start");
+                  const eEl = document.getElementById("adhoc-end");
+                  const k = btn.getAttribute("data-win-preset");
+                  if (k === "30m") { sEl.value = fmtLocal(new Date(now.getTime() - 30*60000)); eEl.value = fmtLocal(now); }
+                  else if (k === "1h") { sEl.value = fmtLocal(new Date(now.getTime() - 60*60000)); eEl.value = fmtLocal(now); }
+                  else if (k === "2h") { sEl.value = fmtLocal(new Date(now.getTime() - 120*60000)); eEl.value = fmtLocal(now); }
+                  else if (k === "am") {
+                    const d = sEl.value ? sEl.value.slice(0,10) : fmtLocal(now).slice(0,10);
+                    sEl.value = d + "T09:00"; eEl.value = d + "T12:30";
+                  } else if (k === "pm") {
+                    const d = sEl.value ? sEl.value.slice(0,10) : fmtLocal(now).slice(0,10);
+                    sEl.value = d + "T14:00"; eEl.value = d + "T17:30";
+                  }
+                };
+              });
+              document.querySelectorAll("[data-pin-rep]").forEach(btn => {
+                btn.onclick = async () => {
+                  const rid = btn.getAttribute("data-pin-rep");
+                  const nextPin = btn.getAttribute("data-pinned") !== "1";
+                  const r = await KSConsole.apiJson("/api/reports/pin", { method: "POST", json: { report_id: rid, pinned: nextPin } });
+                  if (r.ok) window.location.reload();
+                };
+              });
+              document.querySelectorAll("[data-del-rep]").forEach(btn => {
+                btn.onclick = () => {
+                  const rid = btn.getAttribute("data-del-rep");
+                  KSConsole.openConfirm({
+                    title: "Delete Session Copy",
+                    html: "Permanently delete session record <code>" + KSConsole.esc(rid) + "</code>?",
+                    btnClass: "danger",
+                    confirmLabel: "Delete",
+                    onConfirm: async (showErr) => {
+                      const r = await KSConsole.apiJson("/api/reports/delete", { method: "POST", json: { report_id: rid } });
+                      if (!r.ok) { showErr(r.data.error || "Delete failed"); return; }
+                      window.location.href = "/adhoc";
+                    }
+                  });
+                };
+              });
+            })();
+            </script>
+            """
+
+            org_name, local_priv = self._shell_context()
             body = f"""
+            {_reports_subnav_html("adhoc")}
+            {parties_datalist}
             {focus_html}
             <div class="card">
-              <h2>Create Ad-Hoc Time-Range Report &amp; Participant Transcript Copy</h2>
-              <p class="muted">Assembles English 15-minute / 1-hour summaries plus the full verbatim transcript (in the original spoken language) for any camera and time range. Video recordings remain on your UniFi Protect DVR.</p>
+              <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:10px">
+                <div>
+                  <h2 style="margin:0">{"Amend Session &amp; Participant Copy" if amend_rep is not None else "Create Session &amp; Participant Copy"}</h2>
+                  <div class="muted">Generates an official printable PDF summary plus the full verbatim transcript in the original spoken language.</div>
+                </div>
+                <div class="row" style="gap:6px">
+                  <button type="button" class="btn sec sm" data-win-preset="30m">Last 30m</button>
+                  <button type="button" class="btn sec sm" data-win-preset="1h">Last 1h</button>
+                  <button type="button" class="btn sec sm" data-win-preset="2h">Last 2h</button>
+                  <button type="button" class="btn sec sm" data-win-preset="am">Morning</button>
+                  <button type="button" class="btn sec sm" data-win-preset="pm">Afternoon</button>
+                </div>
+              </div>
               <form method="post" action="/adhoc/generate">
                 <input type="hidden" name="csrf_token" value="{esc(csrf)}"/>
                 <div class="row" style="margin-bottom:12px">
                   <div class="field">
-                    <label>Room / Camera</label>
+                    <label>Room</label>
                     <select name="camera" required>{"".join(cam_opts)}</select>
                   </div>
                   <div class="field">
                     <label>Start Date &amp; Time</label>
-                    <input type="datetime-local" name="start_dt" value="{esc(start_default)}" required/>
+                    <input type="datetime-local" id="adhoc-start" name="start_dt" value="{esc(start_default)}" required/>
                   </div>
                   <div class="field">
                     <label>End Date &amp; Time</label>
-                    <input type="datetime-local" name="end_dt" value="{esc(end_default)}" required/>
+                    <input type="datetime-local" id="adhoc-end" name="end_dt" value="{esc(end_default)}" required/>
                   </div>
                 </div>
-                <div class="row" style="margin-bottom:12px">
+                <div class="row" style="margin-bottom:14px">
                   <div class="field">
-                    <label>Breakdown Granularity</label>
+                    <label>Summary Detail</label>
                     <select name="bucket">
-                      <option value="15"{" selected" if sel_bucket_q == "15" else ""}>15-Minute Summaries</option>
-                      <option value="60"{" selected" if sel_bucket_q == "60" else ""}>1-Hour Rollups (from 15m)</option>
-                      <option value="0"{" selected" if sel_bucket_q == "0" else ""}>Single Unified Session</option>
+                      <option value="15"{" selected" if sel_bucket_q == "15" else ""}>15-Minute Detail</option>
+                      <option value="60"{" selected" if sel_bucket_q == "60" else ""}>Hourly Overview</option>
+                      <option value="0"{" selected" if sel_bucket_q == "0" else ""}>Unified Single Session</option>
                     </select>
                   </div>
                   <div class="field">
-                    <label>Meeting / Case Title (Optional)</label>
-                    <input type="text" name="title" placeholder="e.g. Client Consultation #2026-108"/>
+                    <label>Session / Matter Title (Optional)</label>
+                    <input type="text" name="title" value="{esc(title_default)}" placeholder="e.g. Client Consultation #2026-108"/>
                   </div>
                   <div class="field" style="flex:2">
-                    <label>Attending Parties (Optional CSV)</label>
-                    <input type="text" name="parties" placeholder="e.g. Mr. Chan (Client), Ms. Lee (Manager)"/>
+                    <label>Participants (Comma-Separated, Optional)</label>
+                    <input type="text" name="parties" list="known-parties-list" value="{esc(parties_default)}" placeholder="e.g. Mr. Chan (Client), Ms. Lee (Mediator)"/>
                   </div>
                 </div>
-                <button type="submit" class="btn">Generate Report &amp; Transcript Copy</button>
+                <button type="submit" class="btn">{"Re-Compile Amended Copy" if amend_rep is not None else "Create Session Copy"}</button>
               </form>
             </div>
             <div class="card">
-              <h3>Saved Ad-Hoc Reports &amp; Transcript Copies</h3>
-              {("<table><thead><tr><th>Title &amp; Window</th><th>Room / Camera</th><th>Mode</th><th>Downloads</th></tr></thead><tbody>" + "".join(rows) + "</tbody></table>") if rows else '<p class="muted">No ad-hoc reports generated yet.</p>'}
+              <h3>Saved Session &amp; Participant Copies</h3>
+              {("<table><thead><tr><th>Session &amp; Window</th><th>Room</th><th>Detail</th><th></th></tr></thead><tbody>" + "".join(rows) + "</tbody></table>") if rows else '<p class="muted">No session copies created yet.</p>'}
             </div>
+            {preset_js}
             """
             self._send_html(200, _portal_shell_html(
-                title="Ad-Hoc & Participant Copy", active_nav="adhoc", body_html=body, csrf_token=csrf, flash_msg=msg, flash_err=err
+                title="Session & Participant Copies",
+                active_nav="adhoc",
+                body_html=body,
+                csrf_token=csrf,
+                role=role,
+                org_name=org_name,
+                local_privacy_ok=local_priv,
+                flash_msg=msg,
+                flash_err=err,
             ))
 
-        def _render_live(self, csrf: str, qs: dict[str, str], msg: str, err: str) -> None:
+        def _render_live(self, csrf: str, role: str, qs: dict[str, str], msg: str, err: str) -> None:
             cams = iv_lib.discover_cameras(portal.store)
             sel_cam = (qs.get("camera") or (cams[0]["camera_id"] if cams else "ALL")).strip()
             today = dt.datetime.now().astimezone().strftime("%Y-%m-%d")
-            s_ms, e_ms = iv_lib.day_bounds_ms(today)
+            date_str = (qs.get("date") or today).strip() or today
+            s_ms, e_ms = iv_lib.day_bounds_ms(date_str)
 
             cam_opts = []
             for c in cams:
                 sel = " selected" if c["camera_id"] == sel_cam else ""
-                cam_opts.append(f'<option value="{esc(c["camera_id"])}"{sel}>{esc(c["room_name"])} ({esc(c["camera_id"])}) [{c["transcript_count"]} speech]</option>')
+                cam_opts.append(f'<option value="{esc(c["camera_id"])}"{sel}>{esc(c["room_name"])} ({c["transcript_count"]} speech)</option>')
 
             events, trans, aliases = ([], [], portal.store.list_party_aliases())
             if sel_cam and sel_cam != "ALL":
                 events, trans, aliases = portal.store.query_window(sel_cam, s_ms, e_ms)
 
-            with contextlib.closing(portal.store._connect()) as conn:
-                s15_cnt = int(conn.execute("SELECT COUNT(*) FROM summaries_15m").fetchone()[0])
-                s1h_cnt = int(conn.execute("SELECT COUNT(*) FROM summaries_1h").fetchone()[0])
-
             tr_html = "".join(
-                f'<tr><td><code>{esc(iv_lib.fmt_clock(int(t["start_ms"]), with_seconds=True))}</code></td>'
-                f'<td>{esc(str(t.get("source") or ""))}</td>'
+                f'<tr><td class="num"><code>{esc(iv_lib.fmt_clock(int(t["start_ms"]), with_seconds=True))}</code></td>'
+                f'<td><span class="tag speech">{esc(str(t.get("language") or "Speech"))}</span></td>'
                 f'<td>{esc(str(t["text"]))}</td></tr>'
                 for t in reversed(trans[-80:])
             )
             ev_html = "".join(
-                f'<tr><td><code>{esc(iv_lib.fmt_clock(int(e["start_ms"]), with_seconds=True))}</code></td>'
-                f'<td><span class="tag on">{esc(str(e["kind"]))}</span></td>'
+                f'<tr><td class="num"><code>{esc(iv_lib.fmt_clock(int(e["start_ms"]), with_seconds=True))}</code></td>'
+                f'<td><span class="tag off">{esc(str(e["kind"]))}</span></td>'
                 f'<td>{esc(str(e.get("summary_text") or ""))}</td></tr>'
                 for e in reversed(events[-50:])
             )
@@ -1493,168 +2080,91 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                 f'<tr><td>{esc(str(a["camera_id"]))}</td>'
                 f'<td><strong>{esc(str(a["display_name"]))}</strong> {esc("(" + str(a["role_note"]) + ")" if a.get("role_note") else "")}</td>'
                 f'<td>{esc(str(a.get("face_or_tag") or "Session Window"))}</td>'
-                f'<td><form method="post" action="/live/delete-alias" style="margin:0">'
-                f'<input type="hidden" name="csrf_token" value="{esc(csrf)}"/>'
-                f'<input type="hidden" name="alias_id" value="{int(a["id"])}"/>'
-                f'<button type="submit" class="btn sec sm">Remove</button></form></td></tr>'
+                + (
+                    f'<td><form method="post" action="/live/delete-alias" style="margin:0">'
+                    f'<input type="hidden" name="csrf_token" value="{esc(csrf)}"/>'
+                    f'<input type="hidden" name="alias_id" value="{int(a["id"])}"/>'
+                    f'<button type="submit" class="btn sec sm">Remove</button></form></td>'
+                    if role == "admin" else "<td></td>"
+                )
+                + "</tr>"
                 for a in aliases[:30]
             )
 
+            org_name, local_priv = self._shell_context()
             body = f"""
+            {_reports_subnav_html("live")}
             <div class="card">
               <div class="row" style="justify-content:space-between;align-items:center">
                 <div>
-                  <h2 style="margin:0">Party Tagging, Room Notes &amp; Today's Raw Feed ({esc(today)})</h2>
-                  <div class="muted">Today on selected camera: <strong>{len(trans)}</strong> speech segments · <strong>{len(events)}</strong> actions · Cached English summaries: <strong>{s15_cnt}</strong> × 15m, <strong>{s1h_cnt}</strong> × 1h</div>
+                  <h2 style="margin:0">Participants, Room Notes &amp; Activity ({esc(date_str)})</h2>
+                  <div class="muted">Selected date: <strong>{len(trans)}</strong> speech segments · <strong>{len(events)}</strong> room events</div>
                 </div>
-                <div class="row">
-                  <form method="get" action="/live" class="row">
-                    <select name="camera" onchange="this.form.submit()">{"".join(cam_opts)}</select>
-                    <button type="submit" class="btn sec">Refresh</button>
-                  </form>
-                  <form method="post" action="/live/rollup" style="margin:0">
-                    <input type="hidden" name="csrf_token" value="{esc(csrf)}"/>
-                    <input type="hidden" name="camera" value="{esc(sel_cam)}"/>
-                    <button type="submit" class="btn">Run 15m → 1h English Rollup Now</button>
-                  </form>
-                </div>
+                <form method="get" action="/live" class="row" style="margin:0">
+                  <input type="date" name="date" value="{esc(date_str)}" onchange="this.form.submit()"/>
+                  <select name="camera" onchange="this.form.submit()">{"".join(cam_opts)}</select>
+                  <button type="submit" class="btn sec">View</button>
+                </form>
               </div>
             </div>
 
-            <div class="row" style="align-items:stretch">
-              <div class="card" style="flex:1;min-width:320px">
-                <h3>Tag Attending Party / Face Alias</h3>
+            <div class="two-col" style="margin-bottom:16px">
+              <div class="card" style="margin:0">
+                <h3>Tag Attending Participant</h3>
                 <form method="post" action="/live/tag-party">
                   <input type="hidden" name="csrf_token" value="{esc(csrf)}"/>
                   <input type="hidden" name="camera" value="{esc(sel_cam)}"/>
+                  <input type="hidden" name="date" value="{esc(date_str)}"/>
                   <div class="row" style="margin-bottom:10px">
-                    <div class="field"><label>Party / Visitor Name</label><input type="text" name="display_name" placeholder="e.g. Mr. Wong" required/></div>
-                    <div class="field"><label>Role / Company</label><input type="text" name="role_note" placeholder="e.g. Vendor Rep"/></div>
+                    <div class="field"><label>Participant Name</label><input type="text" name="display_name" placeholder="e.g. Mr. Wong" required/></div>
+                    <div class="field"><label>Role / Organization</label><input type="text" name="role_note" placeholder="e.g. Client"/></div>
                   </div>
                   <div class="row" style="margin-bottom:10px">
-                    <div class="field"><label>Start Time (blank=all day)</label><input type="time" name="start_time"/></div>
-                    <div class="field"><label>End Time (blank=all day)</label><input type="time" name="end_time"/></div>
-                    <div class="field"><label>Face ID Match (optional)</label><input type="text" name="face_or_tag" placeholder="Optional Face name"/></div>
+                    <div class="field"><label>From (blank = all day)</label><input type="time" name="start_time"/></div>
+                    <div class="field"><label>Until (blank = all day)</label><input type="time" name="end_time"/></div>
+                    <div class="field"><label>Face Name Match (Optional)</label><input type="text" name="face_or_tag" placeholder="Optional"/></div>
                   </div>
-                  <button type="submit" class="btn">Save Party Tag</button>
+                  <button type="submit" class="btn">Save Participant</button>
                 </form>
-                {('<table style="margin-top:12px"><thead><tr><th>Cam</th><th>Party</th><th>Scope</th><th></th></tr></thead><tbody>' + al_html + "</tbody></table>") if al_html else ""}
+                {('<table style="margin-top:12px"><thead><tr><th>Room</th><th>Participant</th><th>Scope</th><th></th></tr></thead><tbody>' + al_html + "</tbody></table>") if al_html else ""}
               </div>
 
-              <div class="card" style="flex:1;min-width:320px">
-                <h3>Log Room Consent / Action Note</h3>
+              <div class="card" style="margin:0">
+                <h3>Log Room Consent / Session Note</h3>
                 <form method="post" action="/live/add-note">
                   <input type="hidden" name="csrf_token" value="{esc(csrf)}"/>
                   <input type="hidden" name="camera" value="{esc(sel_cam)}"/>
+                  <input type="hidden" name="date" value="{esc(date_str)}"/>
                   <div class="field" style="margin-bottom:10px">
-                    <label>Note / Consent Record (logged at current timestamp)</label>
-                    <input type="text" name="note_text" placeholder="e.g. All parties entered room and confirmed recording consent" required/>
+                    <label>Consent or Session Note</label>
+                    <input type="text" name="note_text" placeholder="e.g. All parties confirmed recording consent" required/>
                   </div>
-                  <button type="submit" class="btn sec">Add Timestamped Note</button>
+                  <button type="submit" class="btn sec">Save Note</button>
                 </form>
               </div>
             </div>
 
-            <div class="row" style="align-items:flex-start">
-              <div class="card" style="flex:3;min-width:340px">
-                <h3>Today's Raw Speech Transcripts (Auto-Detected Spoken Language)</h3>
-                {("<table><thead><tr><th>Time</th><th>Source</th><th>Verbatim Speech</th></tr></thead><tbody>" + tr_html + "</tbody></table>") if tr_html else '<p class="muted">No speech segments recorded today for this camera yet.</p>'}
+            <div class="two-col">
+              <div class="card" style="margin:0">
+                <h3>Verbatim Speech ({esc(date_str)})</h3>
+                {("<table><thead><tr><th>Time</th><th>Language</th><th>Verbatim Speech</th></tr></thead><tbody>" + tr_html + "</tbody></table>") if tr_html else '<p class="muted">No speech segments recorded on this date.</p>'}
               </div>
-              <div class="card" style="flex:2;min-width:300px">
-                <h3>Today's Observed Room Actions</h3>
-                {("<table><thead><tr><th>Time</th><th>Type</th><th>Observation</th></tr></thead><tbody>" + ev_html + "</tbody></table>") if ev_html else '<p class="muted">No action events recorded today for this camera yet.</p>'}
+              <div class="card" style="margin:0">
+                <h3>Observed Room Activity ({esc(date_str)})</h3>
+                {("<table><thead><tr><th>Time</th><th>Type</th><th>Observation</th></tr></thead><tbody>" + ev_html + "</tbody></table>") if ev_html else '<p class="muted">No room events recorded on this date.</p>'}
               </div>
             </div>
             """
             self._send_html(200, _portal_shell_html(
-                title="Parties & Notes", active_nav="live", body_html=body, csrf_token=csrf, flash_msg=msg, flash_err=err
-            ))
-
-        def _render_settings(self, csrf: str, msg: str, err: str) -> None:
-            cams = iv_lib.discover_cameras(portal.store)
-            st = portal.store.get_settings()
-
-            cam_rows = []
-            for c in cams:
-                cid = esc(c["camera_id"])
-                cam_rows.append(f"""
-                <tr>
-                  <td><strong><code>{cid}</code></strong><br/><span class="muted">{int(c["transcript_count"])} speech · {int(c["event_count"])} actions</span></td>
-                  <td colspan="3">
-                    <form method="post" action="/settings/room" class="row" style="align-items:center">
-                      <input type="hidden" name="csrf_token" value="{esc(csrf)}"/>
-                      <input type="hidden" name="camera_id" value="{cid}"/>
-                      <label><input type="checkbox" name="enabled" value="1"{" checked" if c["enabled"] else ""}/> Include in Daily Report</label>
-                      <input type="text" name="room_name" value="{esc(c["room_name"])}" placeholder="Room Name (e.g. Interview Room 1)" style="width:240px"/>
-                      <input type="text" name="protect_camera_id" value="{esc(c.get("protect_camera_id") or "")}" placeholder="Optional Protect 24-hex Camera ID" style="width:240px"/>
-                      <button type="submit" class="btn sm">Save</button>
-                    </form>
-                  </td>
-                </tr>
-                """)
-
-            body = f"""
-            <div class="card">
-              <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:10px">
-                <div>
-                  <h2 style="margin:0">Camera Room Labels &amp; Daily Report Scope</h2>
-                  <div class="muted">Whisper Large-v3 automatically detects whatever language is spoken (100+ languages) for raw transcripts; all 15-minute and 1-hour reports are generated in English.</div>
-                </div>
-                <form method="post" action="/settings/backfill" style="margin:0">
-                  <input type="hidden" name="csrf_token" value="{esc(csrf)}"/>
-                  <button type="submit" class="btn sec">Import Historical Transcripts from Keystone DB</button>
-                </form>
-              </div>
-              <table>
-                <thead><tr><th>Camera ID &amp; Records</th><th colspan="3">Room Display Name &amp; Optional Protect ID Link</th></tr></thead>
-                <tbody>{"".join(cam_rows) or '<tr><td colspan="4" class="muted">No cameras discovered yet.</td></tr>'}</tbody>
-              </table>
-            </div>
-
-            <div class="card">
-              <h2>Automatic 15m → 1h English Rollup &amp; Daily Schedule</h2>
-              <form method="post" action="/settings/global">
-                <input type="hidden" name="csrf_token" value="{esc(csrf)}"/>
-                <div class="row" style="margin-bottom:12px">
-                  <div class="field">
-                    <label>Auto 15-Min &amp; 1-Hour Summary Rollups</label>
-                    <select name="rollup_auto_enabled">
-                      <option value="1"{" selected" if st.get("rollup_auto_enabled", "1") == "1" else ""}>Enabled (:00/:15/:30/:45 → hourly)</option>
-                      <option value="0"{" selected" if st.get("rollup_auto_enabled") == "0" else ""}>Manual Only</option>
-                    </select>
-                  </div>
-                  <div class="field">
-                    <label>Auto-Assemble Daily Report</label>
-                    <select name="daily_auto_enabled">
-                      <option value="1"{" selected" if st.get("daily_auto_enabled", "1") == "1" else ""}>Enabled</option>
-                      <option value="0"{" selected" if st.get("daily_auto_enabled") == "0" else ""}>Disabled</option>
-                    </select>
-                  </div>
-                  <div class="field">
-                    <label>Daily Report Time (HH:MM)</label>
-                    <input type="time" name="daily_report_time" value="{esc(st.get("daily_report_time", "23:55"))}" required/>
-                  </div>
-                </div>
-                <div class="field" style="margin-bottom:12px">
-                  <label>Official Room Consent Banner (printed on Management &amp; Participant Transcript Copies)</label>
-                  <textarea name="default_consent_notice" rows="2">{esc(st.get("default_consent_notice", iv_lib.DEFAULT_CONSENT_NOTICE))}</textarea>
-                </div>
-                <button type="submit" class="btn">Save Schedule &amp; Policy</button>
-              </form>
-            </div>
-
-            <div class="card">
-              <h2>Change Portal PIN / Password</h2>
-              <form method="post" action="/settings/pin" class="row">
-                <input type="hidden" name="csrf_token" value="{esc(csrf)}"/>
-                <div class="field"><label>New PIN / Password (4–64 chars)</label><input type="password" name="new_pin" minlength="4" maxlength="64" required/></div>
-                <div class="field"><label>Confirm New PIN / Password</label><input type="password" name="confirm_pin" minlength="4" maxlength="64" required/></div>
-                <button type="submit" class="btn sec">Update PIN</button>
-              </form>
-            </div>
-            """
-            self._send_html(200, _portal_shell_html(
-                title="Cameras & Schedule", active_nav="settings", body_html=body, csrf_token=csrf, flash_msg=msg, flash_err=err
+                title="Participants & Notes",
+                active_nav="live",
+                body_html=body,
+                csrf_token=csrf,
+                role=role,
+                org_name=org_name,
+                local_privacy_ok=local_priv,
+                flash_msg=msg,
+                flash_err=err,
             ))
 
         # --------------------------------------------------------------
@@ -1665,7 +2175,7 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
             ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
             if route == "/api/backup/inspect-upload" and ctype == "application/octet-stream":
                 raw = self._read_raw_bytes(wc_lib.MAX_IDENTITY_UPLOAD_BYTES)
-                if self._require_api_auth(check_csrf=True) is None:
+                if self._require_api_auth(check_csrf=True, require_admin=True) is None:
                     return
                 try:
                     staged = portal.console.stage_uploaded_identity_archive(qs.get("filename", "identity.tar.zst"), raw)
@@ -1680,10 +2190,141 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                 self._send_json(400, {"ok": False, "error": f"Malformed JSON payload: {wc_lib.plain_text(exc)}"})
                 return
 
-            if self._require_api_auth(check_csrf=True, payload=data) is None:
+            viewer_allowed = {"/api/timeline/tag-party", "/api/timeline/add-note"}
+            auth = self._require_api_auth(
+                check_csrf=True,
+                require_admin=(route not in viewer_allowed),
+                payload=data,
+            )
+            if auth is None:
                 return
 
             try:
+                if route == "/api/timeline/tag-party":
+                    cam = str(data.get("camera") or "*").strip() or "*"
+                    d_str = str(data.get("date") or dt.datetime.now().astimezone().strftime("%Y-%m-%d")).strip()
+                    s_t = str(data.get("start_time") or "").strip()
+                    e_t = str(data.get("end_time") or "").strip()
+                    s_ms = iv_lib.parse_user_datetime(s_t, default_date=d_str) if s_t else 0
+                    e_ms = iv_lib.parse_user_datetime(e_t, default_date=d_str) if e_t else 0
+                    portal.store.add_party_alias(
+                        camera_id=cam,
+                        display_name=str(data.get("display_name") or ""),
+                        role_note=str(data.get("role_note") or ""),
+                        face_or_tag=str(data.get("face_or_tag") or ""),
+                        start_ms=s_ms,
+                        end_ms=e_ms,
+                    )
+                    self._send_json(200, {"ok": True})
+                    return
+
+                if route == "/api/timeline/add-note":
+                    cam = str(data.get("camera") or "").strip()
+                    txt = str(data.get("note_text") or "").strip()
+                    if not (cam and txt):
+                        self._send_json(400, {"ok": False, "error": "Camera and note_text are required."})
+                        return
+                    d_str = str(data.get("date") or "").strip()
+                    clk = str(data.get("clock_time") or "").strip()
+                    ts = iv_lib.parse_user_datetime(clk, default_date=d_str) if (d_str and clk) else iv_lib.now_ms()
+                    portal.store.add_timeline_event(
+                        camera_id=cam, start_ms=ts, end_ms=ts, kind="note", summary_text=f"Note: {txt}"
+                    )
+                    self._send_json(200, {"ok": True})
+                    return
+
+                if route == "/api/settings/room":
+                    cid = str(data.get("camera_id") or "").strip()
+                    if not cid:
+                        self._send_json(400, {"ok": False, "error": "camera_id is required."})
+                        return
+                    en_arg = bool(data["enabled"]) if "enabled" in data else None
+                    room = portal.store.upsert_room(
+                        cid,
+                        room_name=str(data.get("room_name") or "").strip() or None,
+                        enabled=en_arg,
+                        protect_camera_id=str(data.get("protect_camera_id") or "").strip() or None,
+                    )
+                    self._send_json(200, {"ok": True, "room": room})
+                    return
+
+                if route == "/api/settings/workspace":
+                    updates: dict[str, str] = {}
+                    if "org_name" in data:
+                        updates["org_name"] = str(data.get("org_name") or "").strip()[:120]
+                    if "default_summary_lang" in data:
+                        sl = str(data.get("default_summary_lang") or "en").strip()
+                        updates["default_summary_lang"] = sl if sl in iv_lib.SUMMARY_LANGUAGES else "en"
+                    if "rollup_auto_enabled" in data:
+                        updates["rollup_auto_enabled"] = "0" if str(data.get("rollup_auto_enabled")) in ("0", "false", "False") else "1"
+                    if "daily_auto_enabled" in data:
+                        updates["daily_auto_enabled"] = "0" if str(data.get("daily_auto_enabled")) in ("0", "false", "False") else "1"
+                    if "daily_report_time" in data:
+                        updates["daily_report_time"] = str(data.get("daily_report_time") or "23:55").strip() or "23:55"
+                    if "retention_days" in data:
+                        rd = max(0, min(3650, int(data.get("retention_days") or 0)))
+                        updates["retention_days"] = str(rd)
+                    if "default_consent_notice" in data:
+                        cn = str(data.get("default_consent_notice") or "").strip()
+                        if cn:
+                            updates["default_consent_notice"] = cn
+                    if updates:
+                        portal.store.set_settings(updates)
+                    rooms_in = data.get("rooms")
+                    if isinstance(rooms_in, list):
+                        for r_item in rooms_in[:200]:
+                            if isinstance(r_item, dict):
+                                r_cid = str(r_item.get("camera_id") or "").strip()
+                                if r_cid:
+                                    portal.store.upsert_room(
+                                        r_cid,
+                                        room_name=str(r_item.get("room_name") or "").strip() or None,
+                                        enabled=bool(r_item.get("enabled", True)),
+                                    )
+                    if updates.get("retention_days") and int(updates["retention_days"]) > 0:
+                        portal.store.prune_expired_records(int(updates["retention_days"]))
+                    self._send_json(200, {"ok": True})
+                    return
+
+                if route == "/api/reports/pin":
+                    rid = str(data.get("report_id") or "").strip()
+                    pinned = bool(data.get("pinned", True))
+                    if not rid or not portal.store.set_report_pinned(rid, pinned):
+                        self._send_json(404, {"ok": False, "error": "Report not found."})
+                        return
+                    self._send_json(200, {"ok": True, "pinned": pinned})
+                    return
+
+                if route == "/api/settings/backfill":
+                    imp = portal.store.backfill_from_activity_db()
+                    self._send_json(200, {
+                        "ok": True,
+                        "imported": imp,
+                        "message": f"Synced {imp['transcripts']} transcripts and {imp['events']} activity events.",
+                    })
+                    return
+
+                if route == "/api/reports/delete":
+                    rid = str(data.get("report_id") or "").strip()
+                    if not rid or not portal.store.delete_report(rid):
+                        self._send_json(404, {"ok": False, "error": "Report not found."})
+                        return
+                    self._send_json(200, {"ok": True})
+                    return
+
+                if route == "/api/security/viewer-pin":
+                    act = str(data.get("action") or "").strip()
+                    if act == "clear":
+                        portal.store.clear_viewer_secret()
+                        self._send_json(200, {"ok": True, "viewer_pin_enabled": False, "message": "Staff / Viewer Passcode disabled."})
+                        return
+                    if act == "set":
+                        portal.store.set_viewer_secret(str(data.get("pin") or ""))
+                        self._send_json(200, {"ok": True, "viewer_pin_enabled": True, "message": "Staff / Viewer Passcode enabled."})
+                        return
+                    self._send_json(400, {"ok": False, "error": "Unknown viewer PIN action."})
+                    return
+
                 if route == "/api/config/save":
                     res = portal.console.save_settings_and_reload(
                         data,
@@ -1817,13 +2458,15 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                     p1 = str(data.get("new_pin") or "").strip()
                     p2 = str(data.get("confirm_pin") or "").strip()
                     if p1 != p2:
-                        self._send_json(400, {"ok": False, "error": "New PIN confirmation did not match."})
+                        self._send_json(400, {"ok": False, "error": "New passcode confirmation did not match."})
                         return
                     portal.store.set_portal_secret(p1)
-                    self._send_json(200, {"ok": True, "message": "Web Portal PIN updated."})
+                    self._send_json(200, {"ok": True, "message": "Administrator Passcode updated."})
                     return
 
                 self._send_json(404, {"ok": False, "error": "Unknown API endpoint"})
+            except (BrokenPipeError, ConnectionResetError):
+                return
             except ValueError as exc:
                 self._send_json(400, {"ok": False, "error": wc_lib.plain_text(exc)})
             except Exception as exc:
@@ -1847,17 +2490,17 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                 p1 = form.get("pin", "").strip()
                 p2 = form.get("pin_confirm", "").strip()
                 if p1 != p2:
-                    self._redirect("/setup-pin?" + urlencode({"err": "PIN confirmation did not match."}))
+                    self._redirect("/setup-pin?" + urlencode({"err": "Passcode confirmation did not match."}))
                     return
                 try:
                     portal.store.set_portal_secret(p1)
                 except ValueError as exc:
                     self._redirect("/setup-pin?" + urlencode({"err": str(exc)}))
                     return
-                tok, _ = portal.sessions.create_session()
+                tok, _ = portal.sessions.create_session(role="admin")
                 cookie = f"{SESSION_COOKIE}={tok}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_TTL_SECONDS}"
-                landing = portal.default_landing_route()
-                self._redirect(landing + "?" + urlencode({"msg": "Portal PIN configured."}), extra_headers={"Set-Cookie": cookie})
+                landing = portal.default_landing_route("admin")
+                self._redirect(landing + "?" + urlencode({"msg": "Administrator passcode configured."}), extra_headers={"Set-Cookie": cookie})
                 return
 
             if route == "/login":
@@ -1866,20 +2509,23 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                 if wait_s:
                     self._redirect("/login?" + urlencode({"err": f"Locked out for {wait_s}s after repeated failed attempts."}))
                     return
-                if portal.store.verify_portal_secret(form.get("pin", "")):
+                matched_role = portal.store.verify_portal_role(form.get("pin", ""))
+                if matched_role is not None:
                     portal.sessions.clear_failures(ip)
-                    tok, _ = portal.sessions.create_session()
+                    tok, _ = portal.sessions.create_session(role=matched_role)
                     cookie = f"{SESSION_COOKIE}={tok}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_TTL_SECONDS}"
-                    self._redirect(portal.default_landing_route(), extra_headers={"Set-Cookie": cookie})
+                    self._redirect(portal.default_landing_route(matched_role), extra_headers={"Set-Cookie": cookie})
                 else:
                     lock_s = portal.sessions.record_failure(ip)
-                    msg = f"Invalid PIN. Locked for {lock_s}s." if lock_s else "Invalid PIN or password."
+                    msg = f"Invalid passcode. Locked for {lock_s}s." if lock_s else "Invalid passcode or PIN."
                     self._redirect("/login?" + urlencode({"err": msg}))
                 return
 
-            csrf = self._require_auth()
-            if csrf is None:
+            admin_form_routes = {"/settings/room", "/settings/backfill", "/settings/global", "/settings/pin", "/live/delete-alias"}
+            auth = self._require_auth(require_admin=(route in admin_form_routes))
+            if auth is None:
                 return
+            csrf, _role = auth
             if not self._verify_csrf(form, csrf):
                 self._send_html(403, "<h1>403 Invalid CSRF Token</h1>")
                 return
@@ -1894,18 +2540,19 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                 date_str = form.get("date", "").strip() or dt.datetime.now().astimezone().strftime("%Y-%m-%d")
                 bucket = 15 if form.get("bucket") == "15" else 60
                 cam = form.get("camera", "ALL").strip() or "ALL"
+                eff_lang = portal.store.get_setting("default_summary_lang", "en")
                 try:
                     iv_lib.generate_daily_report(
                         portal.store,
                         date_str=date_str,
                         bucket_minutes=bucket,
                         camera_id=cam,
-                        summary_lang="en",
+                        summary_lang=eff_lang,
                         llm_fn=portal.llm_fn,
                     )
                     self._redirect("/daily?" + urlencode({
                         "date": date_str, "camera": cam, "bucket": str(bucket),
-                        "msg": f"Generated {bucket}-minute English daily report for {date_str}.",
+                        "msg": f"Compiled official {bucket}-minute snapshot for {date_str}.",
                     }))
                 except Exception as exc:
                     self._redirect("/daily?" + urlencode({"date": date_str, "err": str(exc)}))
@@ -1913,6 +2560,7 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
 
             if route == "/adhoc/generate":
                 cam = form.get("camera", "").strip()
+                eff_lang = portal.store.get_setting("default_summary_lang", "en")
                 try:
                     s_ms = iv_lib.parse_user_datetime(form.get("start_dt", ""))
                     e_ms = iv_lib.parse_user_datetime(form.get("end_dt", ""))
@@ -1925,14 +2573,14 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                         start_ms=s_ms,
                         end_ms=e_ms,
                         bucket_minutes=bucket,
-                        summary_lang="en",
+                        summary_lang=eff_lang,
                         title=form.get("title", ""),
                         explicit_parties=parties,
                         llm_fn=portal.llm_fn,
                     )
                     self._redirect("/adhoc?" + urlencode({
                         "report_id": rep["report_id"],
-                        "msg": "English Report & Verbatim Transcript Copy generated.",
+                        "msg": "Session report & verbatim participant copy ready.",
                     }))
                 except Exception as exc:
                     self._redirect("/adhoc?" + urlencode({"err": str(exc)}))
@@ -1940,19 +2588,20 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
 
             if route == "/live/rollup":
                 cam = form.get("camera", "ALL").strip()
-                stats = iv_lib.run_periodic_rollups(portal.store, lookback_hours=24, summary_lang="en", llm_fn=portal.llm_fn)
+                eff_lang = portal.store.get_setting("default_summary_lang", "en")
+                stats = iv_lib.run_periodic_rollups(portal.store, lookback_hours=24, summary_lang=eff_lang, llm_fn=portal.llm_fn)
                 self._redirect("/live?" + urlencode({
                     "camera": cam,
-                    "msg": f"Completed English rollup across {stats['cameras']} active camera(s): {stats['slots_15m']} x 15m summaries -> {stats['slots_1h']} x 1h rollups.",
+                    "msg": f"Refreshed summaries across {stats['cameras']} room(s).",
                 }))
                 return
 
             if route == "/live/tag-party":
                 cam = form.get("camera", "*").strip() or "*"
-                today = dt.datetime.now().astimezone().strftime("%Y-%m-%d")
+                d_str = form.get("date", "").strip() or dt.datetime.now().astimezone().strftime("%Y-%m-%d")
                 try:
-                    s_ms = iv_lib.parse_user_datetime(form["start_time"], default_date=today) if form.get("start_time") else 0
-                    e_ms = iv_lib.parse_user_datetime(form["end_time"], default_date=today) if form.get("end_time") else 0
+                    s_ms = iv_lib.parse_user_datetime(form["start_time"], default_date=d_str) if form.get("start_time") else 0
+                    e_ms = iv_lib.parse_user_datetime(form["end_time"], default_date=d_str) if form.get("end_time") else 0
                     portal.store.add_party_alias(
                         camera_id=cam,
                         display_name=form.get("display_name", ""),
@@ -1961,26 +2610,28 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                         start_ms=s_ms,
                         end_ms=e_ms,
                     )
-                    self._redirect("/live?" + urlencode({"camera": cam, "msg": "Party tag saved."}))
+                    self._redirect("/live?" + urlencode({"camera": cam, "date": d_str, "msg": "Participant tag saved."}))
                 except Exception as exc:
-                    self._redirect("/live?" + urlencode({"camera": cam, "err": str(exc)}))
+                    self._redirect("/live?" + urlencode({"camera": cam, "date": d_str, "err": str(exc)}))
                 return
 
             if route == "/live/delete-alias":
                 with contextlib.suppress(ValueError):
                     portal.store.delete_party_alias(int(form.get("alias_id") or 0))
-                self._redirect("/live?" + urlencode({"msg": "Party tag removed."}))
+                self._redirect("/live?" + urlencode({"msg": "Participant tag removed."}))
                 return
 
             if route == "/live/add-note":
                 cam = form.get("camera", "").strip()
                 txt = form.get("note_text", "").strip()
+                d_str = form.get("date", "").strip() or dt.datetime.now().astimezone().strftime("%Y-%m-%d")
                 if cam and txt:
-                    ts = iv_lib.now_ms()
+                    today = dt.datetime.now().astimezone().strftime("%Y-%m-%d")
+                    ts = iv_lib.now_ms() if d_str == today else iv_lib.parse_user_datetime("09:00", default_date=d_str)
                     portal.store.add_timeline_event(
                         camera_id=cam, start_ms=ts, end_ms=ts, kind="note", summary_text=f"Note: {txt}"
                     )
-                self._redirect("/live?" + urlencode({"camera": cam, "msg": "Room note recorded."}))
+                self._redirect("/live?" + urlencode({"camera": cam, "date": d_str, "msg": "Room note recorded."}))
                 return
 
             if route == "/settings/room":
@@ -1990,41 +2641,41 @@ def make_handler_class(portal: InterviewPortalApp) -> type[BaseHTTPRequestHandle
                         cid,
                         room_name=form.get("room_name", "").strip() or None,
                         enabled=(form.get("enabled") == "1"),
-                        summary_lang="en",
                         protect_camera_id=form.get("protect_camera_id", "").strip() or None,
                     )
-                self._redirect("/settings?" + urlencode({"msg": f"Saved camera settings for {cid}."}))
+                self._redirect("/settings?" + urlencode({"msg": f"Saved room settings for {cid}."}))
                 return
 
             if route == "/settings/backfill":
                 imported = portal.store.backfill_from_activity_db()
                 self._redirect("/settings?" + urlencode({
-                    "msg": f"Imported {imported['transcripts']} transcripts and {imported['events']} actions from Keystone activity DB.",
+                    "msg": f"Synced {imported['transcripts']} transcripts and {imported['events']} events.",
                 }))
                 return
 
             if route == "/settings/global":
+                sl = form.get("default_summary_lang", "en").strip()
                 portal.store.set_settings({
                     "rollup_auto_enabled": "1" if form.get("rollup_auto_enabled") == "1" else "0",
                     "daily_auto_enabled": "1" if form.get("daily_auto_enabled") == "1" else "0",
                     "daily_report_time": form.get("daily_report_time", "23:55").strip() or "23:55",
-                    "default_summary_lang": "en",
+                    "default_summary_lang": sl if sl in iv_lib.SUMMARY_LANGUAGES else "en",
                     "default_consent_notice": form.get("default_consent_notice", "").strip() or iv_lib.DEFAULT_CONSENT_NOTICE,
                 })
-                self._redirect("/settings?" + urlencode({"msg": "Saved 15m->1h rollup & daily report schedule."}))
+                self._redirect("/settings?" + urlencode({"msg": "Saved workspace schedule & consent policy."}))
                 return
 
             if route == "/settings/pin":
                 p1 = form.get("new_pin", "").strip()
                 p2 = form.get("confirm_pin", "").strip()
                 if p1 != p2:
-                    self._redirect("/settings?" + urlencode({"err": "New PIN confirmation did not match."}))
+                    self._redirect("/settings?" + urlencode({"tab": "system", "err": "Passcode confirmation did not match."}))
                     return
                 try:
                     portal.store.set_portal_secret(p1)
-                    self._redirect("/settings?" + urlencode({"msg": "Portal PIN updated."}))
+                    self._redirect("/settings?" + urlencode({"tab": "system", "msg": "Administrator Passcode updated."}))
                 except ValueError as exc:
-                    self._redirect("/settings?" + urlencode({"err": str(exc)}))
+                    self._redirect("/settings?" + urlencode({"tab": "system", "err": str(exc)}))
                 return
 
             self._send_html(404, "<h1>404 Not Found</h1>")
@@ -2057,7 +2708,7 @@ def build_server(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Keystone Per-Camera Zoom Timeline & English 15m->1h Report Web Portal")
+    parser = argparse.ArgumentParser(description="Keystone Local AI Appliance Web Console & Transcript Portal")
     parser.add_argument("--keystone-dir", default="", help="Keystone root directory (default: $KEYSTONE_DIR or /opt/keystone)")
     parser.add_argument("--bind", default=os.environ.get("KEYSTONE_INTERVIEW_BIND", "0.0.0.0"), help="Listen address (default: 0.0.0.0)")
     parser.add_argument("--port", type=int, default=int(os.environ.get("KEYSTONE_INTERVIEW_PORT", "8090")), help="TCP port (default: 8090)")
@@ -2079,7 +2730,7 @@ def main(argv: list[str] | None = None) -> int:
         start_scheduler=not args.no_scheduler,
     )
     LOG.info(
-        "Keystone Camera Timeline & Report Portal listening on http://%s:%d (DB: %s)",
+        "Keystone Local AI Web Console & Portal listening on http://%s:%d (DB: %s)",
         args.bind,
         args.port,
         paths.db_path,

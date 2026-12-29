@@ -335,9 +335,17 @@ class WebConsoleControlTest(unittest.TestCase):
 
             with opener.open(f"{self.base}/monitor", timeout=5) as r:
                 mon_html = r.read().decode("utf-8")
-            self.assertIn("1 · Reload All Models", mon_html)
-            self.assertIn("2 · Reboot", mon_html)
-            self.assertIn("3 · Shutdown", mon_html)
+            self.assertIn("UniFi Protect AI Topology", mon_html)
+            self.assertIn("Paired Cameras &amp; Rooms", mon_html)
+            self.assertIn("triggerReload", mon_html)
+            self.assertIn("triggerReboot", mon_html)
+            self.assertIn("triggerShutdown", mon_html)
+
+            with opener.open(f"{self.base}/system", timeout=5) as r:
+                sys_html = r.read().decode("utf-8")
+            self.assertIn("AI Model Pipelines &amp; VRAM Residency", sys_html)
+            self.assertIn("Offline AI Model Cache", sys_html)
+            self.assertIn("Live Container, Kernel &amp; NVMe SMART Logs", sys_html)
 
     def test_03_wizard_finish_and_config_secret_redaction_roundtrip(self) -> None:
         opener, csrf = self._login_and_get_csrf()
@@ -383,7 +391,7 @@ class WebConsoleControlTest(unittest.TestCase):
 
         # Root '/' now lands on '/monitor' since setup_completed is True
         with opener.open(f"{self.base}/", timeout=5) as r:
-            self.assertIn("AI Model Pipelines &amp; VRAM Residency", r.read().decode("utf-8"))
+            self.assertIn("UniFi Protect AI Topology", r.read().decode("utf-8"))
 
         # Explicitly clearing controller_api_key via /api/config/save clears only that key
         code, res = self._post_json(
@@ -504,6 +512,183 @@ class WebConsoleControlTest(unittest.TestCase):
         self.assertTrue(h["ok"])
         self.assertFalse(h["pinConfigured"])
         self.assertFalse(h["setupCompleted"])
+
+    def test_06_viewer_vs_admin_role_separation_and_spotlight_search(self) -> None:
+        admin_opener, admin_csrf = self._login_and_get_csrf("4321")
+
+        # Enable Staff / Viewer passcode
+        code, vres = self._post_json(
+            admin_opener,
+            "/api/security/viewer-pin",
+            {"action": "set", "pin": "8888"},
+            csrf=admin_csrf,
+        )
+        self.assertEqual(code, 200, vres)
+        self.assertTrue(vres["viewer_pin_enabled"])
+
+        # Seed a room + speech segment for Spotlight Search
+        self.portal.store.upsert_room("CAM01", room_name="Mediation Suite A", enabled=True)
+        self.portal.store.add_transcript_segments(
+            "CAM01",
+            [{"start_ms": 1700000010000, "end_ms": 1700000020000, "language": "en", "text": "Reviewing escrow milestone and delivery schedule."}],
+        )
+
+        # Sign in as Staff Viewer
+        v_opener, v_csrf = self._login_and_get_csrf("8888")
+        with v_opener.open(f"{self.base}/monitor", timeout=5) as r:
+            v_mon = r.read().decode("utf-8")
+        self.assertIn('name="portal-role" content="viewer"', v_mon)
+
+        # Viewer can search multi-token queries and tag participants / notes inline
+        with v_opener.open(f"{self.base}/api/search?q=escrow+schedule", timeout=5) as r:
+            s_res = json.loads(r.read().decode("utf-8"))
+        self.assertTrue(s_res["ok"])
+        self.assertGreaterEqual(s_res["count"], 1)
+        self.assertEqual(s_res["results"][0]["room_name"], "Mediation Suite A")
+
+        # Verify 60 speech hits AND 60 newer action events never starve Consent / Note matches in kind=all or kind=people
+        self.portal.store.add_timeline_event(
+            camera_id="CAM01",
+            start_ms=1700000005000,
+            kind="note",
+            summary_text="Note: All parties confirmed recording consent.",
+        )
+        added_sp = self.portal.store.add_transcript_segments(
+            "CAM01",
+            [
+                {"start_ms": 1700000100000 + i * 5000, "end_ms": 1700000102000 + i * 5000, "language": "en", "text": f"Consent discussion segment {i}"}
+                for i in range(60)
+            ],
+        )
+        self.assertEqual(added_sp, 60)
+        for i in range(60):
+            self.portal.store.add_timeline_event(
+                camera_id="CAM01",
+                start_ms=1700000500000 + i * 5000,
+                kind="action_caption",
+                summary_text=f"Room consent posture check {i}",
+            )
+        with v_opener.open(f"{self.base}/api/search?q=consent&kind=all&limit=50", timeout=5) as r:
+            all_res = json.loads(r.read().decode("utf-8"))
+        self.assertEqual(all_res["count"], 50)
+        self.assertTrue(any(it["kind"] == "note" for it in all_res["results"]))
+        with v_opener.open(f"{self.base}/api/search?q=consent&kind=people&limit=50", timeout=5) as r:
+            ppl_res = json.loads(r.read().decode("utf-8"))
+        self.assertEqual(ppl_res["kind"], "people")
+        self.assertEqual(ppl_res["count"], 50)
+        self.assertTrue(any(it["kind"] == "note" for it in ppl_res["results"]))
+        self.assertTrue(all(it["kind"] in ("note", "action", "party") for it in ppl_res["results"]))
+
+        code, t_res = self._post_json(
+            v_opener,
+            "/api/timeline/tag-party",
+            {"camera": "CAM01", "date": "2026-12-28", "display_name": "Ms. Lee", "role_note": "Mediator"},
+            csrf=v_csrf,
+        )
+        self.assertEqual(code, 200, t_res)
+        code, n_res = self._post_json(
+            v_opener,
+            "/api/timeline/add-note",
+            {"camera": "CAM01", "date": "2026-12-28", "clock_time": "10:00", "note_text": "Consent confirmed"},
+            csrf=v_csrf,
+        )
+        self.assertEqual(code, 200, n_res)
+
+        # Viewer is strictly blocked (403) from Admin API GETs & POSTs
+        for admin_get in ("/api/config/state", "/api/backup/download", "/api/logs"):
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                v_opener.open(f"{self.base}{admin_get}", timeout=5)
+            self.assertEqual(ctx.exception.code, 403, admin_get)
+            ctx.exception.close()
+
+        for admin_post in (
+            "/api/config/save",
+            "/api/settings/workspace",
+            "/api/settings/room",
+            "/api/control/reload",
+            "/api/control/reboot",
+            "/api/control/factory-reset",
+            "/api/reports/delete",
+            "/api/reports/pin",
+        ):
+            code, b_res = self._post_json(v_opener, admin_post, {"confirm": "RESET"}, csrf=v_csrf)
+            self.assertEqual(code, 403, admin_post)
+            self.assertFalse(b_res["ok"])
+
+        # Viewer attempting POST /live/delete-alias is redirected away without deleting the alias
+        aliases_before = self.portal.store.list_party_aliases()
+        self.assertEqual(len(aliases_before), 1)
+        del_form = urllib.parse.urlencode({"csrf_token": v_csrf, "alias_id": str(aliases_before[0]["id"])}).encode("utf-8")
+        v_opener.open(urllib.request.Request(f"{self.base}/live/delete-alias", data=del_form, method="POST"), timeout=5).read()
+        self.assertEqual(len(self.portal.store.list_party_aliases()), 1)
+
+    def test_07_inspector_rename_preserves_scope_batch_workspace_and_legal_hold(self) -> None:
+        opener, csrf = self._login_and_get_csrf("4321")
+
+        # Exclude driveway camera from Daily Digest, then rename via Inspector (omitting enabled) -> must stay enabled=False!
+        self.portal.store.upsert_room("DRV01", room_name="Driveway Raw", enabled=False)
+        code, r_res = self._post_json(
+            opener,
+            "/api/settings/room",
+            {"camera_id": "DRV01", "room_name": "Main Driveway LPR"},
+            csrf=csrf,
+        )
+        self.assertEqual(code, 200, r_res)
+        drv_after = self.portal.store.get_room("DRV01")
+        self.assertEqual(drv_after["room_name"], "Main Driveway LPR")
+        self.assertEqual(int(drv_after["enabled"]), 0)
+
+        # Batch workspace & rooms save (0ms no-reload endpoint)
+        code, w_res = self._post_json(
+            opener,
+            "/api/settings/workspace",
+            {
+                "org_name": "Lin & Partners LLP",
+                "retention_days": "0",
+                "rooms": [
+                    {"camera_id": "DRV01", "room_name": "North Driveway LPR", "enabled": False},
+                    {"camera_id": "MED01", "room_name": "Mediation Suite 1", "enabled": True},
+                ],
+            },
+            csrf=csrf,
+        )
+        self.assertEqual(code, 200, w_res)
+        self.assertEqual(self.portal.store.get_setting("org_name"), "Lin & Partners LLP")
+        self.assertEqual(self.portal.store.get_room("MED01")["room_name"], "Mediation Suite 1")
+        self.assertEqual(int(self.portal.store.get_room("DRV01")["enabled"]), 0)
+
+        # Generate two historical adhoc reports (120 days ago), place Legal Hold on rep_hold, and run 30-day retention pruning
+        old_start = iv_lib.now_ms() - (120 * 86_400_000)
+        old_end = old_start + 3_600_000
+        self.portal.store.add_transcript_segments(
+            "MED01",
+            [{"start_ms": old_start + 5000, "end_ms": old_start + 12000, "language": "en", "text": "Signed settlement terms."}],
+        )
+        iv_lib.run_periodic_rollups(self.portal.store, lookback_hours=24 * 125, up_to_ms=old_end + 3_600_000, llm_fn=lambda *a, **k: None)
+        rep_hold = iv_lib.generate_adhoc_report(
+            self.portal.store, camera_id="MED01", start_ms=old_start, end_ms=old_end, title="Held Settlement", llm_fn=lambda *a, **k: None
+        )
+        rep_temp = iv_lib.generate_adhoc_report(
+            self.portal.store, camera_id="MED01", start_ms=old_start, end_ms=old_end + 60_000, title="Expired Draft", llm_fn=lambda *a, **k: None
+        )
+
+        # Verify .ZIP contains SHA256SUMS.txt & Interview-Record.json
+        import zipfile
+        zip_path = self.portal.store.paths.interview_dir / rep_hold["zip_rel_path"]
+        with zipfile.ZipFile(zip_path) as zf:
+            self.assertIn("SHA256SUMS.txt", zf.namelist())
+            self.assertIn("Interview-Record.json", zf.namelist())
+
+        # Pin rep_hold under Legal Hold -> deletion must fail with 400 and 30-day retention prune must preserve rep_hold while pruning rep_temp
+        code, p_res = self._post_json(opener, "/api/reports/pin", {"report_id": rep_hold["report_id"], "pinned": True}, csrf=csrf)
+        self.assertEqual(code, 200, p_res)
+        code, d_res = self._post_json(opener, "/api/reports/delete", {"report_id": rep_hold["report_id"]}, csrf=csrf)
+        self.assertEqual(code, 400, d_res)
+
+        pruned = self.portal.store.prune_expired_records(retention_days=30)
+        self.assertEqual(pruned["reports"], 1)
+        self.assertIsNotNone(self.portal.store.get_report(rep_hold["report_id"]))
+        self.assertIsNone(self.portal.store.get_report(rep_temp["report_id"]))
 
 
 if __name__ == "__main__":
